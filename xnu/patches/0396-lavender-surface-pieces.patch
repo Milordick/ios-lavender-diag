@@ -1,0 +1,37 @@
+From: x <x@x>
+Subject: [PATCH] lavender-0396: surfaces for the GPU: neighbouring pieces are one
+
+diff --git a/iokit/Kernel/arm/SweetGPU.cpp b/iokit/Kernel/arm/SweetGPU.cpp
+--- a/iokit/Kernel/arm/SweetGPU.cpp
++++ b/iokit/Kernel/arm/SweetGPU.cpp
+@@ -352,6 +352,17 @@
+ 		if (s->scanoutPhys) {
+ 			seg = len;
+ 		}
++		/*
++		 * 0396: a piece may end where the next one begins (at the 4 GB line, say): that is one piece for the GPU. One of the
++		 * camera's preview buffers was refused, the same each time it came round: the viewfinder blinked twice a second.
++		 */
++		while (pa != 0 && seg != 0 && seg < len) {
++			IOByteCount more = 0;
++			if (md->getPhysicalSegment(seg, &more, kIOMemoryMapperNone) != pa + seg || more == 0) {
++				break;
++			}
++			seg += more;
++		}
+ 	}
+ 	a->size = (len + PAGE_MASK) & ~(uint64_t)PAGE_MASK;
+ 	a->offset = s->offset;
+@@ -363,6 +374,12 @@
+ 	IOReturn ret = kIOReturnSuccess;
+ 	if (md == NULL || pa == 0 || seg < len) {
+ 		ret = kIOReturnUnsupported;     /* not in one piece: the GPU (physical addresses) cannot reach it */
++		static uint32_t told;
++		if (told++ < 40) {
++			IOLog("SWEET HGPU: %s: surface %u, %ux%u fmt %#x: no one piece: %s, %llu bytes, first %llu at %#llx, wrapped %d\n", fName,
++			    a->surface, s->width, s->height, s->pixelFormat, md != NULL ? md->getMetaClass()->getClassName() : "no memory",
++			    len, (uint64_t)seg, pa, s->wrapped);
++		}
+ 	} else if (a->handle != 0xffffffffu) {
+ 		IOLockLock(fLock);
+ 		uint32_t i, freeAt = HG_MAX_BOS;
