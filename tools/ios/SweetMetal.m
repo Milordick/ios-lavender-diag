@@ -66,6 +66,7 @@ extern int strncmp(const char *, const char *, size_t);
 extern size_t strlen(const char *);
 extern uint32_t IOSurfaceGetID(void *);
 extern uint32_t IOSurfaceGetSeed(void *);       /* counts the times it was written */
+extern size_t IOSurfaceGetAllocSize(void *);
 extern void *IOSurfaceGetBaseAddress(void *), *IOSurfaceGetBaseAddressOfPlane(void *, uint64_t);
 extern uint64_t IOSurfaceGetWidth(void *), IOSurfaceGetHeight(void *), IOSurfaceGetBytesPerRow(void *), IOSurfaceGetPlaneCount(void *);
 extern uint64_t IOSurfaceGetWidthOfPlane(void *, uint64_t), IOSurfaceGetHeightOfPlane(void *, uint64_t), IOSurfaceGetBytesPerRowOfPlane(void *, uint64_t);
@@ -797,6 +798,7 @@ struct sweet_vattr { uint32_t format, offset, buffer; };
 	int shared;             /* an IOSurface's memory: the handle is shared by every texture of the surface */
 	void *surface;          /* the IOSurface, held; 0 when made from an ID alone */
 	uint32_t from, seed;    /* the surface's row bytes when the GPU cannot take them: b is a copy as of that seed; else 0 */
+	uint64_t at;                    /* of such a copy: where the plane begins in the surface */
 	volatile uint32_t written;      /* that copy is drawn into by a command buffer not yet committed */
 	volatile uint32_t pending;      /* committed ones that will write_back() to the surface: until then the copy is newer */
 	uint32_t loaded;                /* the surface was read once (its seed starts at 0: not a sign of that) */
@@ -1223,6 +1225,7 @@ write_back(SweetMetalCommandBuffer *cb, int drawn)
 		} else {
 			sg_buffer_read(&dev, &t->b);
 			char *out = IOSurfaceGetBaseAddress(t->surface);
+			out = out ? out + t->at : out;
 			for (uint32_t y = 0; out && y < t->height; y++) {
 				const volatile uint64_t *src = (const volatile uint64_t *)((char *)t->b.cpu + (uint64_t)y * t->pitch);
 				uint64_t *dst = (uint64_t *)(out + (uint64_t)y * t->from);
@@ -1810,6 +1813,7 @@ refresh(SweetMetalTexture *t)
 		return;
 	}
 	const char *in = IOSurfaceGetBaseAddress(t->surface);
+	in = in ? in + t->at : in;
 	for (uint32_t y = 0; in && y < t->height; y++) {
 		volatile uint64_t *dst = (volatile uint64_t *)((char *)t->b.cpu + (uint64_t)y * t->pitch);
 		const uint64_t *src = (const uint64_t *)(in + (uint64_t)y * t->from);
@@ -3096,8 +3100,53 @@ stencil_face(id s, uint32_t *mask)
 }
 /*
  * One plane of a surface with several: the camera's and films' pictures, brightness (R8Unorm) and colours (RG8Unorm) apart.
- * The kernel's answer has the whole surface; where the planes are IOSurface knows. Read in place, so only rows that fit the GPU.
+ * The kernel's answer has the whole surface; where the planes are IOSurface knows. Read in place, if the rows fit the GPU.
+ * Now and then one of the camera's buffers has memory in many pieces, out of the GPU's reach: that one is read from a copy (see
+ * refresh). Left out, the viewfinder was black each time it came round: twice a second.
  */
+- (id)planeCopy:(void *)surface format:(uint32_t)f size:(uint32_t)cpp width:(uint32_t)w height:(uint32_t)h rows:(uint32_t)row at:(uint64_t)at
+{
+	SweetMetalTexture *x = 0;
+	os_unfair_lock_lock(&surf_lock);
+	for (int i = 0; i < 128 && !x; i++) {
+		SweetMetalTexture *c = copies[i];
+		if (c && !c->turn && c->from == row && c->at == at && c->width == w && c->height == h && c->cpp == cpp &&
+		    IOSurfaceGetID(c->surface) == IOSurfaceGetID(surface) && objc_msgSend_try((id)c, sel_registerName("_tryRetain"))) {
+			x = c;
+		}
+	}
+	os_unfair_lock_unlock(&surf_lock);
+	if (x) {
+		id v = [x newTextureViewWithPixelFormat:f];
+		[x release];
+		return v;
+	}
+	x = make([SweetMetalTexture class]);
+	if (sg_buffer_new(&dev, &x->b, (uint64_t)row * h) != 0) {
+		say("SweetMetal: no memory for the copy of a plane");
+		[x release];
+		return (id)0;
+	}
+	x->width = w;
+	x->height = h;
+	x->pitch = row;
+	x->from = row;
+	x->at = at;
+	x->format = f;
+	x->type = 2;
+	x->cpp = cpp;
+	x->surface = [(id)surface retain];
+	os_unfair_lock_lock(&surf_lock);
+	for (int i = 0; i < 128; i++) {
+		if (!copies[i]) {
+			copies[i] = x;
+			break;
+		}
+	}
+	os_unfair_lock_unlock(&surf_lock);
+	copy_note(x, "a plane, out of reach", IOSurfaceGetSeed(surface));
+	return (id)x;
+}
 - (id)planeTextureWithDescriptor:(id)d iosurface:(void *)surface plane:(uint64_t)plane
 {
 	char m[160];
@@ -3116,6 +3165,10 @@ stencil_face(id s, uint32_t *mask)
 			x->shared = 1;
 		}
 		os_unfair_lock_unlock(&surf_lock);
+	}
+	if (r && r != -1 && row <= 65536 && at + row * h <= IOSurfaceGetAllocSize(surface)) {
+		[x release];
+		return [self planeCopy:surface format:f size:cpp width:(uint32_t)w height:(uint32_t)h rows:(uint32_t)row at:at];
 	}
 	if (r || at + row * h > info.size) {
 		snprintf(m, sizeof(m), "SweetMetal: plane %llu of IOSurface %u: %llux%llu, format %u, rows %llu at %#llx of %#llx: refused (%#x)",

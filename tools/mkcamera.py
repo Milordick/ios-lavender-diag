@@ -52,11 +52,15 @@ def sensor(channel, name, test):
          'pins %d %d %d %x' % (s['reset'], s['high'][0], s['high'][-1], s['vdig']),
          'expose %x %x %x %x %d %s' % (lines or 0, gain, one, most, spare, order)]
     t.append('frame %x' % (0x340 if wide == 2 else 0x380e))             # length of a picture in lines
+    t.append('mains 50')                                                # lamps' mains, Hz: 60 in America and others
+    if name == 'front':
+        t.append('turned 180')                                          # mounted the other way round (seen by the user)
     t.append('full 8')                                                  # up to this gain photos have all points; above, 2 x 2 are added
     t += tuning(name)
     t += ['i %x %x %d' % tuple(r[:3]) for r in j['init']]
+    # last number: lines a second; the rear sensor's table has no clock, 480 MHz fits the measured 29.7 pictures a second
     for info, regs in zip(j['info'], j['modes']):
-        t.append('mode %d %d %d %d %d' % (info['w'], info['h'], info['line'], info['frame'], info['op'] * 10 // s['lanes'] // 1000))
+        t.append('mode %d %d %d %d %d %d' % (info['w'], info['h'], info['line'], info['frame'], info['op'] * 10 // s['lanes'] // 1000, (info['clock'] or 480000000) // info['line']))
         t += ['r %x %x %d' % tuple(r[:3]) for r in regs]
         if test:
             t.append('r 600 2 0' if wide == 2 else 'r 5e00 80 0')

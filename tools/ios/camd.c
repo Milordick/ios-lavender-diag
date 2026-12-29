@@ -78,7 +78,7 @@ writer(void *arg)
 /* ---- settings ---- */
 
 struct reg { uint32_t reg, val, ms; };
-struct mode { uint32_t w, h, line, frame, kbit; struct reg *r; uint32_t n; };
+struct mode { uint32_t w, h, line, frame, kbit, speed; struct reg *r; uint32_t n; };
 #define CHANNELS 6
 static struct sensor {
 	uint32_t port, lanes, bus, addr, wide, clkcmd, clkbr, clkpin, reset, high[2], vdig;
@@ -93,6 +93,8 @@ static struct sensor {
 	struct { double r, m[9]; } matrix[4];           /* sensor's colours -> sRGB in the light with that red/green */
 	uint32_t nwhite, nmatrix;
 	uint32_t framereg;                              /* a picture's length in lines: more for longer exposures */
+	uint32_t mains;                                 /* Hz: lamps pulse twice as often; exposures last whole pulses */
+	uint32_t turned;                                /* 180: the sensor is mounted the other way round */
 	uint32_t full;                                  /* up to this gain a photo is taken with all points */
 } sensors[CHANNELS], *now = &sensors[0];                /* by iOS's channel: 0 back, 2 front; the one in use */
 #define conf (*now)
@@ -136,7 +138,8 @@ settings(void)
 		    sscanf(l, "expose %x %x %x %x %u %7s", &conf.lines, &conf.gain, &conf.one, &conf.most, &conf.spare, conf.order) == 6) {
 			continue;
 		}
-		if (sscanf(l, "full %u", &conf.full) == 1 || sscanf(l, "frame %x", &conf.framereg) == 1) {
+		if (sscanf(l, "full %u", &conf.full) == 1 || sscanf(l, "frame %x", &conf.framereg) == 1 ||
+		    sscanf(l, "mains %u", &conf.mains) == 1 || sscanf(l, "turned %u", &conf.turned) == 1) {
 			continue;
 		}
 		double d[10];
@@ -167,7 +170,7 @@ settings(void)
 		} else if (strncmp(l, "mode ", 5) == 0 && conf.nmodes < 8) {
 			m = &conf.mode[conf.nmodes++];
 			m->r = calloc(1024, sizeof(r));
-			(void)sscanf(l, "mode %u %u %u %u %u", &m->w, &m->h, &m->line, &m->frame, &m->kbit);
+			(void)sscanf(l, "mode %u %u %u %u %u %u", &m->w, &m->h, &m->line, &m->frame, &m->kbit, &m->speed);
 		} else if (m != NULL && m->n < 1024 && sscanf(l, "r %x %x %u", &r.reg, &r.val, &r.ms) == 3) {
 			m->r[m->n++] = r;
 		}
@@ -766,6 +769,27 @@ develop_photo(const uint8_t *raw, uint32_t w, uint32_t h, uint32_t stride, const
 	return ok;
 }
 
+/* turns the picture by 180 degrees: the last point becomes the first */
+static void
+turn(struct picture *p)
+{
+	const uint32_t n = p->w * p->h, nc = p->photo ? n / 4 : n;
+	uint8_t *l = p->luma;
+	uint16_t *c = (uint16_t *)(void *)p->chroma;
+	dispatch_apply(BANDS, dispatch_get_global_queue(QOS_CLASS_USER_INTERACTIVE, 0), ^(size_t b) {
+		for (uint32_t i = (uint32_t)(n / 2 * b / BANDS); i < n / 2 * (b + 1) / BANDS; i++) {
+			const uint8_t t = l[i];
+			l[i] = l[n - 1 - i];
+			l[n - 1 - i] = t;
+		}
+		for (uint32_t i = (uint32_t)(nc / 2 * b / BANDS); i < nc / 2 * (b + 1) / BANDS; i++) {
+			const uint16_t t = c[i];
+			c[i] = c[nc - 1 - i];
+			c[nc - 1 - i] = t;
+		}
+	});
+}
+
 static void
 paint(IOSurfaceRef s, const struct picture *p)
 {
@@ -814,11 +838,20 @@ set_exposure(const struct mode *m, uint32_t l, uint32_t g)
  */
 #define SLOWER  2
 #define DIGITAL 3.0
+/* the most whole pulses of the lamps in l lines; less than one: in sunlight it does not matter */
+static double
+whole(double l, double pulse)
+{
+	return l < pulse ? l : (double)(uint32_t)(l / pulse) * pulse;
+}
+
 static void
 expose(const struct mode *m)
 {
 	static double e = 400;                          /* lines at gain 1 */
-	const double mean = means[1] * digital, aim_ = 200, top = m->frame - conf.spare, longest = conf.framereg != 0 ? SLOWER * top : top;
+	const double mean = means[1] * digital, aim_ = 200, most_lines = m->frame - conf.spare;
+	const double pulse = conf.mains != 0 && m->speed != 0 ? m->speed / (2.0 * conf.mains) : 1;
+	const double top = whole(most_lines, pulse), longest = conf.framereg != 0 ? whole(SLOWER * most_lines, pulse) : top;
 	const double k = aim_ / (mean < 2 ? 2 : mean), one = conf.one;
 	settled = k < 1.25 && k > 0.8;
 	if (k > 1.1 || k < 0.9) {
@@ -827,9 +860,9 @@ expose(const struct mode *m)
 	const double sensor = longest * conf.most / one, most = sensor * DIGITAL;
 	e = e < 4 ? 4 : e > most ? most : e;
 	settled |= e >= most;
-	double l = e < top ? e : top, g = e / l;
+	double l = whole(e < top ? e : top, pulse), g = e / l;
 	if (g > 4) {
-		l = e / 4 < longest ? e / 4 : longest;
+		l = whole(e / 4 < longest ? e / 4 : longest, pulse);
 		g = e / l;
 	}
 	const double d = g > conf.most / one ? g * one / conf.most : 1;
@@ -873,7 +906,11 @@ measure(const uint8_t *raw, uint32_t w, uint32_t h, uint32_t stride)
 	uint16_t two[2][WIDEST];
 	double all[3] = { 0 }, part[3] = { 0 }, white[3] = { 0 };
 	uint32_t n = 0, np = 0, nw = 0;
-	const struct area a = aim != 3 && bright.w > 0 ? bright : view;
+	struct area a = aim != 3 && bright.w > 0 ? bright : view;
+	if (conf.turned != 0) {
+		a.x = 1 - a.x - a.w;
+		a.y = 1 - a.y - a.h;
+	}
 	const uint32_t x0 = (uint32_t)(a.x * w), x1 = (uint32_t)((a.x + a.w) * w), y0 = (uint32_t)(a.y * h), y1 = (uint32_t)((a.y + a.h) * h);
 	for (uint32_t y = 0; y + 16 <= h; y += 16) {
 		unpack(two[0], raw + y * stride, w);
@@ -1291,11 +1328,15 @@ photo(const struct mode *m, const uint8_t *raw, uint32_t number, uint64_t when)
 	}
 	const uint64_t t2 = clock_gettime_nsec_np(CLOCK_UPTIME_RAW);
 	const uint32_t w = u->w, h = u->h, row = row_of(u);
+	const bool turned = conf.turned != 0;
 	developing = true;
 	dispatch_async(dispatch_get_global_queue(QOS_CLASS_USER_INITIATED, 0), ^{
 		struct picture q = p;
 		const uint64_t t3 = clock_gettime_nsec_np(CLOCK_UPTIME_RAW);
 		if (develop_photo(copy, w, h, row, &k, &q)) {
+			if (turned) {
+				turn(&q);
+			}
 			const uint64_t t4 = clock_gettime_nsec_np(CLOCK_UPTIME_RAW);
 			finished(number, when, &q);
 			say("photo of %u x %u: brightness %.0f, preview's %.0f; %u looks; taken in %.0f ms, back in %.0f, developed in %.0f, written in %.0f", w, h,
@@ -1368,6 +1409,19 @@ run(const struct mode *m)
 		const uint64_t t0 = clock_gettime_nsec_np(CLOCK_UPTIME_RAW);
 		const uint8_t *raw = memory + done * size;
 		develop(raw, m->w, m->h, stride, &p);
+		if (conf.turned != 0) {
+			turn(&p);
+		}
+		/* the last pictures' brightness, to see blinking */
+		static uint16_t row[32];
+		row[number % 32] = (uint16_t)(mean_of(raw, m) * 10);
+		if (number % 100 == 99) {
+			char t[32 * 6 + 1] = "";
+			for (uint32_t i = 0; i < 32; i++) {
+				snprintf(t + strlen(t), sizeof(t) - strlen(t), " %u", row[(number + 1 + i) % 32]);
+			}
+			say("ten times the brightness of 32 pictures:%s; %u lines, gain %x", t, lines, gain);
+		}
 		const uint64_t t1 = clock_gettime_nsec_np(CLOCK_UPTIME_RAW);
 		finished(number, when, &p);
 		const uint64_t t2 = clock_gettime_nsec_np(CLOCK_UPTIME_RAW);
