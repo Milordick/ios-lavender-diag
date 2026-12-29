@@ -1,0 +1,175 @@
+From: x <x@x>
+Subject: [PATCH] lavender-0405: no zero-register stores to the emulated SMMU, a persistent log that stays valid, no packet contents in the log
+
+diff --git a/bsd/dev/sweet_gpu.c b/bsd/dev/sweet_gpu.c
+index efbb131..8b76088 100644
+--- a/bsd/dev/sweet_gpu.c
++++ b/bsd/dev/sweet_gpu.c
+@@ -105,6 +105,11 @@ rd(vm_offset_t b, uint32_t off)
+ static inline void
+ wr(vm_offset_t b, uint32_t off, uint32_t v)
+ {
++	/*
++	 * 0405: V in a register of its own, also when it is 0. The SMMU's registers are emulated by the hypervisor, and a
++	 * store from the zero register (str wzr) never comes back: the core hangs, and later the phone resets.
++	 */
++	__asm__ volatile ("" : "+r" (v));
+ 	*(volatile uint32_t *)(b + off) = v;
+ 	__asm__ volatile ("dsb sy" ::: "memory");
+ }
+diff --git a/bsd/dev/sweet_usb.c b/bsd/dev/sweet_usb.c
+index 99e9d11..bd3a24f 100644
+--- a/bsd/dev/sweet_usb.c
++++ b/bsd/dev/sweet_usb.c
+@@ -6787,7 +6787,7 @@ ud_log_thread(void *arg __unused, wait_result_t wr __unused)
+ 	struct sockaddr_in to;
+ 	uint64_t pos = sweet_log_position();
+ 
+-	pos = pos > 65536 ? pos - 65536 : 0;
++	pos = pos > 262144 ? pos - 262144 : 0;          /* from the start of the kernel, as a rule */
+ 	bzero(&to, sizeof(to));
+ 	to.sin_len = sizeof(to);
+ 	to.sin_family = AF_INET;
+diff --git a/iokit/Kernel/arm/TopazModem.cpp b/iokit/Kernel/arm/TopazModem.cpp
+index 6958054..f6b3b7c 100644
+--- a/iokit/Kernel/arm/TopazModem.cpp
++++ b/iokit/Kernel/arm/TopazModem.cpp
+@@ -4387,14 +4387,6 @@ htt_rx(const uint8_t *p, uint32_t len)
+ 			htt_msdus++;
+ 			uint16_t mlen;
+ 			memcpy(&mlen, d + 8, 2);
+-			if (htt_msdus >= 36 && htt_msdus < 136) {
+-				/* boot 108: ping replies stop after ~41; one line per MSDU around that */
+-				const uint32_t *w = (const uint32_t *)(htt_buf + (pa - htt_buf_pa));
+-				const uint32_t *q = (const uint32_t *)(htt_buf + (pa - htt_buf_pa) + 4 * OFF_MSDU_PAYLOAD);
+-				LOG("t=%u ms: msdu %u info %02x len %u e %02x%02x%02x%02x | %08x %08x %08x %08x | %08x %08x %08x %08x %08x %08x %08x %08x %08x %08x", g_ms,
+-				    htt_msdus, p[1], mlen, d[10], d[11], d[8], d[9], w[1], w[4], w[7], w[13], q[0], q[1], q[2], q[3], q[4],
+-				    q[5], q[6], q[7], q[8], q[9]);
+-			}
+ 			if (p[1] & 1) {
+ 				/*
+ 				 * offload (ath10k htt_rx_h_rx_offload): no rx descriptor; struct
+@@ -4405,21 +4397,6 @@ htt_rx(const uint8_t *p, uint32_t len)
+ 				const uint8_t *b = htt_buf + (pa - htt_buf_pa);
+ 				uint16_t ol;
+ 				memcpy(&ol, b, 2);
+-				static unsigned olog;
+-				if (olog++ < 8) {
+-					LOG("t=%u ms: htt: offload msdu len %u (desc len %u) peer %02x%02x vdev %u tid %u: fc %02x %02x", g_ms, ol,
+-					    mlen, b[3], b[2], b[4], b[5], b[7], b[8]);
+-					for (unsigned o = 0; o < 128; o += 32) {
+-						LOG("  buf+%03u: %08x %08x %08x %08x %08x %08x %08x %08x", o, ((const uint32_t *)(b + o))[0],
+-						    ((const uint32_t *)(b + o))[1], ((const uint32_t *)(b + o))[2], ((const uint32_t *)(b + o))[3],
+-						    ((const uint32_t *)(b + o))[4], ((const uint32_t *)(b + o))[5], ((const uint32_t *)(b + o))[6],
+-						    ((const uint32_t *)(b + o))[7]);
+-					}
+-					const uint8_t *q = b + 4 * OFF_MSDU_PAYLOAD;
+-					LOG("  payload: %08x %08x %08x %08x %08x %08x %08x %08x", ((const uint32_t *)q)[0], ((const uint32_t *)q)[1],
+-					    ((const uint32_t *)q)[2], ((const uint32_t *)q)[3], ((const uint32_t *)q)[4], ((const uint32_t *)q)[5],
+-					    ((const uint32_t *)q)[6], ((const uint32_t *)q)[7]);
+-				}
+ 				if (ol == 0 && mlen <= HTT_BUF_SIZE - 4 * OFF_MSDU_PAYLOAD) {
+ 					w_rx_native(b + 4 * OFF_MSDU_PAYLOAD, mlen);   /* boot 107: header len 0; try the descriptor layout */
+ 				}
+@@ -6112,14 +6089,7 @@ w_tx_pump(void)
+ 		len = etxq[i].len;
+ 		memcpy(one, etxq[i].d, len);
+ 		IOSimpleLockUnlock(etxq_lock);
+-		static unsigned pumped;
+-		if (pumped++ < 4) {
+-			LOG("t=%u ms: tx pump: frame %u, %u bytes, type %02x%02x, to %02x:..", g_ms, pumped, len, one[12], one[13], one[0]);
+-		}
+ 		bool sent = s_state == S_UP && w_tx_ether(one, len, false);
+-		if (pumped <= 4) {
+-			LOG("t=%u ms: tx pump: frame %u %s", g_ms, pumped, sent ? "handed to HTT" : "NOT sent");
+-		}
+ 		if (!sent) {
+ 			if (s_state != S_UP) {
+ 				IOSimpleLockLock(etxq_lock);
+diff --git a/osfmk/kern/exception.c b/osfmk/kern/exception.c
+index e1a5b8b..00ed322 100644
+--- a/osfmk/kern/exception.c
++++ b/osfmk/kern/exception.c
+@@ -779,6 +779,7 @@ pac_exception_triage(
+  *		KERN_SUCCESS if exception is handled by any of the handlers.
+  */
+ int debug4k_panic_on_exception = 0;
++extern int proc_pid(struct proc *);     /* 0405: vm_protos.h has it with MACH_ASSERT only */
+ kern_return_t
+ exception_triage(
+ 	exception_type_t        exception,
+diff --git a/pexpert/arm/pe_serial.c b/pexpert/arm/pe_serial.c
+index bf4c257..33e4bba 100644
+--- a/pexpert/arm/pe_serial.c
++++ b/pexpert/arm/pe_serial.c
+@@ -774,16 +774,37 @@ struct sweet_pstore_buf {
+ static volatile struct sweet_pstore_buf *pstore_buf;
+ static uint32_t pstore_cap;
+ 
++/*
++ * 0405: how much was ever written. Several cores log at once: each takes its place here. The header is only ever made
++ * from this number: with "start" beyond "size" the recovery throws the whole zone away.
++ */
++static _Atomic uint64_t pstore_total;
++
+ static void
+-pstore_putc(uint8_t c)
++pstore_text(const char *c, uint32_t size)
+ {
+ 	volatile struct sweet_pstore_buf *b = pstore_buf;
+-	if (b == NULL || pstore_cap == 0) {
++	uint64_t t;
++	if (b == NULL || pstore_cap == 0 || size == 0) {
+ 		return;
+ 	}
+-	b->data[b->start] = c;
+-	b->start = (b->start + 1 >= pstore_cap) ? 0 : b->start + 1;
+-	b->size = (b->size >= pstore_cap) ? pstore_cap : b->size + 1;
++	uint32_t at = (uint32_t)(os_atomic_add_orig(&pstore_total, (uint64_t)size, relaxed) % pstore_cap);
++	for (uint32_t i = 0; i < size; i++) {
++		b->data[at] = (uint8_t)c[i];
++		at = at + 1 >= pstore_cap ? 0 : at + 1;
++	}
++	do {
++		t = os_atomic_load(&pstore_total, relaxed);
++		b->size = t >= pstore_cap ? pstore_cap : (uint32_t)t;
++		b->start = (uint32_t)(t % pstore_cap);
++		__asm__ volatile ("dsb sy" ::: "memory");
++	} while (t != os_atomic_load(&pstore_total, relaxed));
++}
++
++static void
++pstore_putc(uint8_t c)
++{
++	pstore_text((const char *)&c, 1);
+ }
+ 
+ static void
+@@ -813,18 +834,7 @@ void sweet_pstore_write(const char *c, int size);
+ void
+ sweet_pstore_write(const char *c, int size)
+ {
+-	volatile struct sweet_pstore_buf *b = pstore_buf;
+-	if (b == NULL || pstore_cap == 0 || size <= 0) {
+-		return;
+-	}
+-	uint32_t at = b->start;
+-	for (int i = 0; i < size; i++) {
+-		b->data[at] = (uint8_t)c[i];
+-		at = at + 1 >= pstore_cap ? 0 : at + 1;
+-	}
+-	b->start = at;
+-	uint32_t n = b->size + (uint32_t)size;
+-	b->size = n > pstore_cap ? pstore_cap : n;
++	pstore_text(c, size > 0 ? (uint32_t)size : 0);
+ }
+ 
+ static void
+@@ -848,6 +858,7 @@ pstore_probe(void)
+ 		b->sig = 0x43474244;
+ 		b->start = 0, b->size = 0;
+ 	}
++	os_atomic_store(&pstore_total, (b->size >= pstore_cap ? (uint64_t)pstore_cap : 0) + b->start, relaxed);
+ 	pstore_buf = b;
+ 	const char *hello = "\n[xnu] console mirror on\n";
+ 	while (*hello) {
