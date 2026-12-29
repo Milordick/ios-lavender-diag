@@ -1,0 +1,323 @@
+diff --git a/bsd/dev/sweet_usb.c b/bsd/dev/sweet_usb.c
+index 6792e9f..14ec3e6 100644
+--- a/bsd/dev/sweet_usb.c
++++ b/bsd/dev/sweet_usb.c
+@@ -2030,8 +2030,11 @@ adsp_setup(void)
+ {
+ 	if (adsp.mdt == 0) {
+ 		adsp_step("allocating metadata buffer");
+-		if (kmem_alloc_contig(kernel_map, &adsp.mdt, ADSP_MDT_MAX, PAGE_MASK, SWEET_DMA_MAX_PN, 0,
+-		    KMA_DATA | KMA_ZERO | KMA_PERMANENT, VM_KERN_MEMORY_IOKIT) != KERN_SUCCESS) {
++		printf("SWEET TR4: adsp kmem_alloc_contig ->\n");
++		kern_return_t tr4kr = kmem_alloc_contig(kernel_map, &adsp.mdt, ADSP_MDT_MAX, PAGE_MASK, SWEET_DMA_MAX_PN, 0,
++		    KMA_DATA | KMA_ZERO | KMA_PERMANENT, VM_KERN_MEMORY_IOKIT);
++		printf("SWEET TR4: adsp kmem_alloc_contig <- %d va %#lx\n", tr4kr, (unsigned long)adsp.mdt);
++		if (tr4kr != KERN_SUCCESS) {
+ 			adsp.mdt = 0;
+ 			return ENOMEM;
+ 		}
+@@ -6575,12 +6578,16 @@ adsp_card_thread(void *arg __unused, wait_result_t wr __unused)
+ 	if (rootvnode == NULLVP || adsp.state != 0) {
+ 		return;
+ 	}
++	printf("SWEET TR4: adsp_card kalloc ->\n");
+ 	uint8_t *b = kalloc_data(CHUNK, Z_WAITOK);
++	printf("SWEET TR4: adsp_card kalloc <- %p\n", b);
+ 	if (b == NULL) {
+ 		return;
+ 	}
+ 	adsp_card = true;
++	printf("SWEET TR4: adsp_card setup ->\n");
+ 	adsp_cmd("setup", out, sizeof(out));
++	printf("SWEET TR4: adsp_card setup <- done\n");
+ 	for (uint32_t f = 0; f < files && why == NULL; f++) {
+ 		char path[64];
+ 		vnode_t vp = NULLVP;
+diff --git a/bsd/kern/sys_generic.c b/bsd/kern/sys_generic.c
+index 5f48b09..18cfd25 100644
+--- a/bsd/kern/sys_generic.c
++++ b/bsd/kern/sys_generic.c
+@@ -224,6 +224,16 @@ valid_for_random_access(struct fileproc *fp)
+  *  valid_for_random_access:ESPIPE
+  *  valid_for_random_access:ENXIO
+  */
++static int tr4_me(void)
++{
++	extern void proc_selfname(char *, int);
++	extern int strcmp(const char *, const char *);
++	char n[32];
++	n[0] = 0;
++	proc_selfname(n, sizeof(n));
++	return strcmp(n, "sweet-gputest") == 0;
++}
++
+ static int
+ preparefileread(struct proc *p, struct fileproc **fp_ret, int fd, int check_for_pread)
+ {
+@@ -232,7 +242,9 @@ preparefileread(struct proc *p, struct fileproc **fp_ret, int fd, int check_for_
+ 
+ 	AUDIT_ARG(fd, fd);
+ 
++	if (tr4_me()) printf("SWEET TR4: preparefileread fd %d -> fdlock\n", fd);
+ 	proc_fdlock_spin(p);
++	if (tr4_me()) printf("SWEET TR4: preparefileread fdlocked\n");
+ 
+ 	error = fp_lookup(p, fd, &fp, 1);
+ 
+@@ -274,7 +286,9 @@ fp_readv(vfs_context_t ctx, struct fileproc *fp, uio_t uio, int flags,
+ 	}
+ 
+ 	count = uio_resid(uio);
++	if (tr4_me()) printf("SWEET TR4: fp_readv -> fo_read count %lld flags %#x\n", (long long)count, flags);
+ 	error = fo_read(fp, uio, flags, ctx);
++	if (tr4_me()) printf("SWEET TR4: fp_readv <- fo_read error %d resid %lld\n", error, (long long)uio_resid(uio));
+ 
+ 	switch (error) {
+ 	case ERESTART:
+@@ -332,7 +346,9 @@ readv_internal(struct proc *p, int fd, uio_t uio, int flags,
+ 	struct vfs_context context;
+ 	int error;
+ 
++	if (tr4_me()) printf("SWEET TR4: readv_internal fd %d nbytes %lld flags %#x\n", fd, (long long)uio_resid(uio), flags);
+ 	if ((error = preparefileread(p, &fp, fd, flags & FOF_OFFSET))) {
++		if (tr4_me()) printf("SWEET TR4: preparefileread failed %d\n", error);
+ 		*retval = 0;
+ 		return error;
+ 	}
+@@ -340,7 +356,9 @@ readv_internal(struct proc *p, int fd, uio_t uio, int flags,
+ 	context = *(vfs_context_current());
+ 	context.vc_ucred = fp->fp_glob->fg_cred;
+ 
++	if (tr4_me()) printf("SWEET TR4: readv_internal -> fp_readv\n");
+ 	error = fp_readv(&context, fp, uio, flags, retval);
++	if (tr4_me()) printf("SWEET TR4: readv_internal <- fp_readv error %d retval %lld\n", error, (long long)*retval);
+ 
+ 	fp_drop(p, fd, fp, 0);
+ 	return error;
+diff --git a/bsd/vfs/vfs_subr.c b/bsd/vfs/vfs_subr.c
+index 125d3ee..4c74256 100644
+--- a/bsd/vfs/vfs_subr.c
++++ b/bsd/vfs/vfs_subr.c
+@@ -6394,6 +6394,16 @@ vnode_drain(vnode_t vp)
+ #define UNAGE_THRESHHOLD        25
+ #define UNAGE_DIRTYTHRESHHOLD    6
+ 
++static int tr4_me(void)
++{
++	extern void proc_selfname(char *, int);
++	extern int strcmp(const char *, const char *);
++	char n[32];
++	n[0] = 0;
++	proc_selfname(n, sizeof(n));
++	return strcmp(n, "sweet-gputest") == 0;
++}
++
+ errno_t
+ vnode_getiocount(vnode_t vp, unsigned int vid, int vflags)
+ {
+@@ -6478,14 +6488,18 @@ vnode_getiocount(vnode_t vp, unsigned int vid, int vflags)
+ 			int error;
+ 
+ 			vp->v_lflag |= VL_TERMWANT;
++			if (tr4_me()) printf("SWEET TR4: vnode_getiocount WAIT term vp %p lflag %#x iocount %d\n", vp, vp->v_lflag, vp->v_iocount);
+ 
+ 			error = msleep(&vp->v_lflag, &vp->v_lock,
+ 			    (PVFS | sleepflg), "vnode getiocount", NULL);
++			if (tr4_me()) printf("SWEET TR4: vnode_getiocount woke term error %d\n", error);
+ 			if (error) {
+ 				return error;
+ 			}
+ 		} else {
++			if (tr4_me()) printf("SWEET TR4: vnode_getiocount WAIT vp %p lflag %#x iocount %d\n", vp, vp->v_lflag, vp->v_iocount);
+ 			msleep(&vp->v_iocount, &vp->v_lock, PVFS, "vnode_getiocount", NULL);
++			if (tr4_me()) printf("SWEET TR4: vnode_getiocount woke\n");
+ 		}
+ 	}
+ 	if (withvid && vid != vp->v_id) {
+diff --git a/bsd/vfs/vfs_vnops.c b/bsd/vfs/vfs_vnops.c
+index 3a94ed4..55c8a22 100644
+--- a/bsd/vfs/vfs_vnops.c
++++ b/bsd/vfs/vfs_vnops.c
+@@ -1019,17 +1019,31 @@ vn_rdwr_64(
+ 	return error;
+ }
+ 
++static int tr4_me(void)
++{
++	extern void proc_selfname(char *, int);
++	extern int strcmp(const char *, const char *);
++	char n[32];
++	n[0] = 0;
++	proc_selfname(n, sizeof(n));
++	return strcmp(n, "sweet-gputest") == 0;
++}
++
+ void
+ vn_offset_lock(struct fileglob *fg)
+ {
++	if (tr4_me()) printf("SWEET TR4: vn_offset_lock enter lflags %#x\n", fg->fg_lflags);
+ 	lck_mtx_lock_spin(&fg->fg_lock);
++	if (tr4_me()) printf("SWEET TR4: vn_offset_lock spun lflags %#x\n", fg->fg_lflags);
+ 	while (fg->fg_lflags & FG_OFF_LOCKED) {
++		if (tr4_me()) printf("SWEET TR4: vn_offset_lock WAIT lflags %#x\n", fg->fg_lflags);
+ 		fg->fg_lflags |= FG_OFF_LOCKWANT;
+ 		msleep(&fg->fg_lflags, &fg->fg_lock, PVFS | PSPIN,
+ 		    "fg_offset_lock_wait", 0);
+ 	}
+ 	fg->fg_lflags |= FG_OFF_LOCKED;
+ 	lck_mtx_unlock(&fg->fg_lock);
++	if (tr4_me()) printf("SWEET TR4: vn_offset_lock got\n");
+ }
+ 
+ void
+@@ -1058,6 +1072,7 @@ vn_read_common(vnode_t vp, struct uio *uio, int fflag, vfs_context_t ctx)
+ 	user_ssize_t  adjusted_read_len;
+ 	user_ssize_t  clippedsize;
+ 
++	if (tr4_me()) printf("SWEET TR4: vn_read_common enter vp %p len %lld fflag %#x\n", vp, (long long)uio_resid(uio), fflag);
+ 	/* Caller has already validated read_len. */
+ 	read_len = uio_resid(uio);
+ 	assert(read_len >= 0 && read_len <= INT_MAX);
+@@ -1066,7 +1081,9 @@ vn_read_common(vnode_t vp, struct uio *uio, int fflag, vfs_context_t ctx)
+ 	clippedsize = 0;
+ 
+ #if CONFIG_MACF
++	if (tr4_me()) printf("SWEET TR4: vn_read_common -> mac_read\n");
+ 	error = mac_vnode_check_read(ctx, vfs_context_ucred(ctx), vp);
++	if (tr4_me()) printf("SWEET TR4: vn_read_common <- mac_read error %d\n", error);
+ 	if (error) {
+ 		return error;
+ 	}
+@@ -1126,12 +1143,14 @@ vn_read_common(vnode_t vp, struct uio *uio, int fflag, vfs_context_t ctx)
+ 		clippedsize = read_len - adjusted_read_len;
+ 	}
+ 
++	if (tr4_me()) printf("SWEET TR4: vn_read_common -> VNOP_READ\n");
+ 	if (vnode_isswap(vp) && !(IO_SKIP_ENCRYPTION & ioflag)) {
+ 		/* special case for swap files */
+ 		error = vn_read_swapfile(vp, uio);
+ 	} else {
+ 		error = VNOP_READ(vp, uio, ioflag, ctx);
+ 	}
++	if (tr4_me()) printf("SWEET TR4: vn_read_common <- VNOP_READ error %d\n", error);
+ 
+ 	if (clippedsize) {
+ 		uio_setresid(uio, (uio_resid(uio) + clippedsize));
+@@ -1156,6 +1175,7 @@ vn_read(struct fileproc *fp, struct uio *uio, int flags, vfs_context_t ctx)
+ 	if (read_len < 0 || read_len > INT_MAX) {
+ 		return EINVAL;
+ 	}
++	if (tr4_me()) printf("SWEET TR4: vn_read enter len %lld flags %#x\n", (long long)read_len, flags);
+ 
+ 	if ((flags & FOF_OFFSET) == 0) {
+ 		vn_offset_lock(fp->fp_glob);
+@@ -1163,13 +1183,17 @@ vn_read(struct fileproc *fp, struct uio *uio, int flags, vfs_context_t ctx)
+ 	} else {
+ 		offset_locked = false;
+ 	}
++	if (tr4_me()) printf("SWEET TR4: vn_read offset locked=%d\n", offset_locked);
+ 	vp = (struct vnode *)fp_get_data(fp);
++	if (tr4_me()) printf("SWEET TR4: vn_read -> vnode_getwithref vp %p\n", vp);
+ 	if ((error = vnode_getwithref(vp))) {
+ 		if (offset_locked) {
+ 			vn_offset_unlock(fp->fp_glob);
+ 		}
++		if (tr4_me()) printf("SWEET TR4: vnode_getwithref failed %d\n", error);
+ 		return error;
+ 	}
++	if (tr4_me()) printf("SWEET TR4: vn_read vnode ok\n");
+ 
+ 	if (offset_locked && (vnode_vtype(vp) != VREG || vnode_isswap(vp))) {
+ 		vn_offset_unlock(fp->fp_glob);
+@@ -1180,7 +1204,9 @@ vn_read(struct fileproc *fp, struct uio *uio, int flags, vfs_context_t ctx)
+ 		uio_setoffset(uio, fp->fp_glob->fg_offset);
+ 	}
+ 
++	if (tr4_me()) printf("SWEET TR4: vn_read -> vn_read_common\n");
+ 	error = vn_read_common(vp, uio, fp->fp_glob->fg_flag, ctx);
++	if (tr4_me()) printf("SWEET TR4: vn_read <- vn_read_common error %d\n", error);
+ 
+ 	if ((flags & FOF_OFFSET) == 0) {
+ 		fp->fp_glob->fg_offset += read_len - uio_resid(uio);
+@@ -1192,6 +1218,7 @@ vn_read(struct fileproc *fp, struct uio *uio, int flags, vfs_context_t ctx)
+ 	}
+ 
+ 	vnode_put(vp);
++	if (tr4_me()) printf("SWEET TR4: vn_read exit error %d\n", error);
+ 	return error;
+ }
+ 
+@@ -1213,6 +1240,7 @@ vn_write(struct fileproc *fp, struct uio *uio, int flags, vfs_context_t ctx)
+ 	rlim_t rlim_cur_fsize = p ? proc_limitgetcur(p, RLIMIT_FSIZE) : 0;
+ 
+ 	write_len = uio_resid(uio);
++	if (tr4_me()) printf("SWEET TR4: vn_write enter len %lld flags %#x\n", (long long)write_len, flags);
+ 	if (write_len < 0 || write_len > INT_MAX) {
+ 		return EINVAL;
+ 	}
+@@ -1226,6 +1254,7 @@ vn_write(struct fileproc *fp, struct uio *uio, int flags, vfs_context_t ctx)
+ 		offset_locked = false;
+ 	}
+ 
++	if (tr4_me()) printf("SWEET TR4: vn_write offset locked=%d\n", offset_locked);
+ 	vp = (struct vnode *)fp_get_data(fp);
+ 	if ((error = vnode_getwithref(vp))) {
+ 		if (offset_locked) {
+@@ -1238,6 +1267,7 @@ vn_write(struct fileproc *fp, struct uio *uio, int flags, vfs_context_t ctx)
+ 		vn_offset_unlock(fp->fp_glob);
+ 		offset_locked = false;
+ 	}
++	if (tr4_me()) printf("SWEET TR4: vn_write vnode ok\n");
+ 
+ #if CONFIG_MACF
+ 	error = mac_vnode_check_write(ctx, vfs_context_ucred(ctx), vp);
+@@ -1376,7 +1406,9 @@ vn_write(struct fileproc *fp, struct uio *uio, int flags, vfs_context_t ctx)
+ 		clippedsize = write_len - adjusted_write_len;
+ 	}
+ 
++	if (tr4_me()) printf("SWEET TR4: vn_write -> VNOP_WRITE\n");
+ 	error = VNOP_WRITE(vp, uio, ioflag, ctx);
++	if (tr4_me()) printf("SWEET TR4: vn_write <- VNOP_WRITE error %d\n", error);
+ 
+ 	/*
+ 	 * If we had to reduce the size of write requested either because
+diff --git a/security/mac_vfs.c b/security/mac_vfs.c
+index 91376bf..30a07dc 100644
+--- a/security/mac_vfs.c
++++ b/security/mac_vfs.c
+@@ -1664,6 +1664,16 @@ mac_vnode_check_open(vfs_context_t ctx, struct vnode *vp, int acc_mode)
+ 	return error;
+ }
+ 
++static int tr4_me(void)
++{
++	extern void proc_selfname(char *, int);
++	extern int strcmp(const char *, const char *);
++	char n[32];
++	n[0] = 0;
++	proc_selfname(n, sizeof(n));
++	return strcmp(n, "sweet-gputest") == 0;
++}
++
+ int
+ mac_vnode_check_read(vfs_context_t ctx, struct ucred *file_cred,
+     struct vnode *vp)
+@@ -1671,6 +1681,7 @@ mac_vnode_check_read(vfs_context_t ctx, struct ucred *file_cred,
+ 	kauth_cred_t cred;
+ 	int error;
+ 
++	if (tr4_me()) printf("SWEET TR4: mac_read enter vp %p\n", vp);
+ #if SECURITY_MAC_CHECK_ENFORCE
+ 	/* 21167099 - only check if we allow write */
+ 	if (!mac_vnode_enforce) {
+@@ -1682,8 +1693,10 @@ mac_vnode_check_read(vfs_context_t ctx, struct ucred *file_cred,
+ 		return 0;
+ 	}
+ 	VFS_KERNEL_DEBUG_START1(53, vp);
++	if (tr4_me()) printf("SWEET TR4: mac_read -> MAC_CHECK\n");
+ 	MAC_CHECK(vnode_check_read, cred, file_cred, vp,
+ 	    mac_vnode_label(vp));
++	if (tr4_me()) printf("SWEET TR4: mac_read <- MAC_CHECK error %d\n", error);
+ 	VFS_KERNEL_DEBUG_END1(53, vp);
+ 
+ 	return error;
