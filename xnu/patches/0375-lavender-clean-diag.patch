@@ -1,5 +1,5 @@
 diff --git a/bsd/dev/sweet_sdhc.c b/bsd/dev/sweet_sdhc.c
-index acb0ff9..8b1df7e 100644
+index acb0ff9..d93267a 100644
 --- a/bsd/dev/sweet_sdhc.c
 +++ b/bsd/dev/sweet_sdhc.c
 @@ -106,6 +106,8 @@
@@ -51,20 +51,33 @@ index acb0ff9..8b1df7e 100644
  		end = deadline_ms(DATA_TIMEOUT_MS);
  		while (!((is = rd(R_INTSTAT)) & (IS_XFER_DONE | IS_ERROR))) {
  			if (mach_absolute_time() > end) {
-@@ -429,10 +436,12 @@ sdhc_cmd(uint32_t idx, uint32_t arg, uint32_t flags, uint8_t *buf, uint32_t bloc
+@@ -429,10 +436,24 @@ sdhc_cmd(uint32_t idx, uint32_t arg, uint32_t flags, uint8_t *buf, uint32_t bloc
  		}
  		wr(R_INTSTAT, IS_XFER_DONE);
  		if (blocks && !cmd_write) {
-+			sdhc_stage_set("dma copy", arg, blocks, len, idx, 0);
++			sdhc_stage_set("flush dcache", arg, blocks, len, idx, 0);
++			sdhc_stage_ptr = (uint64_t)(uintptr_t)buf;
  			flush_dcache64((addr64_t)(sh->dma_pa + DMA_DATA_OFF), len, TRUE);
- 			memcpy(buf, (const void *)(sh->dma + DMA_DATA_OFF), len);
+-			memcpy(buf, (const void *)(sh->dma + DMA_DATA_OFF), len);
++			for (uint32_t coff = 0; coff < len; coff += (uint32_t)PAGE_SIZE) {
++				uint32_t n = MIN((uint32_t)PAGE_SIZE, len - coff);
++				ppnum_t pn = pmap_find_phys(kernel_pmap, (addr64_t)(uintptr_t)(buf + coff));
++				sdhc_stage_set("copy page", arg, blocks, len, coff, pn);
++				if (pn == 0) {
++					sdhc_stage_set("NO PMAP", arg, blocks, len, coff, 0);
++					*errbits = 0x5d5d;
++					return EIO;
++				}
++				memcpy(buf + coff, (const uint8_t *)(sh->dma + DMA_DATA_OFF) + coff, n);
++			}
++			sdhc_stage_set("dma copy done", arg, blocks, len, idx, 0);
  		}
  	}
 +	sdhc_stage_set("cmd ok", arg, blocks, len, idx, 0);
  	*errbits = 0;
  	return 0;
  }
-@@ -470,6 +479,7 @@ sdhc_read(uint64_t lba, uint32_t blocks, uint8_t *buf)
+@@ -470,6 +491,7 @@ sdhc_read(uint64_t lba, uint32_t blocks, uint8_t *buf)
  	/* SDSC cards address bytes, SDHC/SDXC and eMMC > 2 GB address sectors */
  	while (blocks) {
  		uint32_t n = MIN(blocks, MAX_BLOCKS);
@@ -72,7 +85,7 @@ index acb0ff9..8b1df7e 100644
  		int e = sdhc_cmd(n > 1 ? 18 : 17, (uint32_t)lba, R1, buf, n, &resp, &err);
  		if (e && e != EINVAL && ++try < SDHC_TRIES) {
  			sdhc_settle("read", lba, e, err, try);
-@@ -498,6 +508,7 @@ sdhc_write(uint64_t lba, uint32_t blocks, const uint8_t *buf)
+@@ -498,6 +520,7 @@ sdhc_write(uint64_t lba, uint32_t blocks, const uint8_t *buf)
  	}
  	while (blocks) {
  		uint32_t n = MIN(blocks, MAX_BLOCKS);
@@ -80,7 +93,7 @@ index acb0ff9..8b1df7e 100644
  		cmd_write = true;
  		int e = sdhc_cmd(n > 1 ? 25 : 24, (uint32_t)lba, R1, (uint8_t *)(uintptr_t)buf, n, &resp, &err);
  		cmd_write = false;
-@@ -1083,8 +1094,145 @@ sweet_sdhc_test(void)
+@@ -1083,8 +1106,146 @@ sweet_sdhc_test(void)
  
  /* ---- 0154: microSD partition block device, root for rd=sdroot0 ---- */
  
@@ -100,6 +113,7 @@ index acb0ff9..8b1df7e 100644
 +static volatile char sdhc_last_waiter[32];
 +static volatile char sdhc_stage[48];
 +static volatile uint32_t sdhc_stage_lba, sdhc_stage_blocks, sdhc_stage_len, sdhc_stage_v1, sdhc_stage_v2;
++static volatile uint64_t sdhc_stage_ptr;
 +static volatile uint32_t sdhc_hb_count;
 +static void sdhc_hb_thread(void *, wait_result_t);
 +
@@ -193,10 +207,10 @@ index acb0ff9..8b1df7e 100644
 +		absolutetime_to_nanoseconds(mach_absolute_time() - t0, &ns);
 +		held = ns / 1000000;
 +	}
-+	snprintf(b, n, "SWEET CLEAN: %s hb %u log %llu sd owner %s op %s held %llu ms stage [%s] lba %#x blocks %u len %u v1 %#x v2 %#x waits %d last %s %llu ms host %s",
++	snprintf(b, n, "SWEET CLEAN: %s hb %u log %llu sd owner %s op %s held %llu ms stage [%s] lba %#x blocks %u len %u v1 %#x v2 %#x ptr %#llx waits %d last %s %llu ms host %s",
 +	    tag, sdhc_hb_count, (unsigned long long)sweet_log_position(), own, sdhc_op_name(sdhc_owner_op),
 +	    (unsigned long long)held, st, sdhc_stage_lba, sdhc_stage_blocks, sdhc_stage_len,
-+	    sdhc_stage_v1, sdhc_stage_v2, (int)sdhc_contention_events, wtr,
++	    sdhc_stage_v1, sdhc_stage_v2, (unsigned long long)sdhc_stage_ptr, (int)sdhc_contention_events, wtr,
 +	    (unsigned long long)sdhc_last_wait_ms, sh ? sh->name : "?");
 +}
 +
@@ -209,7 +223,7 @@ index acb0ff9..8b1df7e 100644
 +static void
 +sdhc_hb_thread(void *arg __unused, wait_result_t wr __unused)
 +{
-+	char b[320];
++	char b[520];
 +	for (;;) {
 +		uint64_t dl;
 +		clock_interval_to_deadline(2000, NSEC_PER_MSEC, &dl);
@@ -226,7 +240,7 @@ index acb0ff9..8b1df7e 100644
  
  static struct {
  	bool ready;
-@@ -1139,7 +1287,9 @@ sdp_strategy(buf_t bp)
+@@ -1139,7 +1300,9 @@ sdp_strategy(buf_t bp)
  		error = EIO;
  		goto done;
  	}
@@ -237,7 +251,7 @@ index acb0ff9..8b1df7e 100644
  	sh = &sd_host;
  	cmd_blksz = BLK;
  	for (uint32_t done = 0; done < count;) {
-@@ -1148,6 +1298,7 @@ sdp_strategy(buf_t bp)
+@@ -1148,6 +1311,7 @@ sdp_strategy(buf_t bp)
  		uint32_t want = MIN(count - done, MAX_BLOCKS * BLK - skip);
  		uint32_t blocks = (skip + want + BLK - 1) / BLK;
  		uint64_t lba = sdp.first + pos / BLK;
@@ -245,7 +259,7 @@ index acb0ff9..8b1df7e 100644
  		if (lba < sdp.first || lba + blocks > sdp.first + sdp.nsect) {
  			panic("SWEET SDHC: I/O outside the partition (lba 0x%llx n %u)", lba, blocks);
  		}
-@@ -1179,8 +1330,9 @@ sdp_strategy(buf_t bp)
+@@ -1179,8 +1343,9 @@ sdp_strategy(buf_t bp)
  		done += want;
  		buf_setresid(bp, count - done);
  	}
@@ -256,7 +270,7 @@ index acb0ff9..8b1df7e 100644
  	buf_unmap(bp);
  done:
  	if (error) {
-@@ -1328,7 +1480,7 @@ sdp_init(void)
+@@ -1328,7 +1493,7 @@ sdp_init(void)
  	sd_host.dma = dma;
  	sd_host.dma_pa = ptoa_64(pn);
  
@@ -265,7 +279,7 @@ index acb0ff9..8b1df7e 100644
  	sh = &sd_host;
  	cmd_blksz = BLK;
  	error = sd_host.ready ? 0 : sd_init();
-@@ -1361,7 +1513,7 @@ sdp_init(void)
+@@ -1361,7 +1526,7 @@ sdp_init(void)
  		    sdp.bounce[0], sdp.bounce[1], (uint32_t)sdp.bounce[2] << 8 | sdp.bounce[3]);
  	}
  	sh = &emmc_host;
@@ -274,7 +288,7 @@ index acb0ff9..8b1df7e 100644
  	if (error) {
  		return error;
  	}
-@@ -1395,6 +1547,12 @@ sdp_init(void)
+@@ -1395,6 +1560,12 @@ sdp_init(void)
  	audio_probe();                  /* 0173: sweetaudio=0 skips it */
  	printf("SWEET SDHC: SD \"%s\" first sector 0x%llx, %llu MiB, %s, /dev/sdroot0 major %d\n",
  	    want, sdp.first, sdp.nsect >> 11, sdp.rw ? "WRITABLE" : "read-only", sdp.bmajor);
@@ -287,7 +301,7 @@ index acb0ff9..8b1df7e 100644
  	return 0;
  }
  
-@@ -1458,7 +1616,7 @@ sdlog_thread(__unused void *arg, __unused wait_result_t wr)
+@@ -1458,7 +1629,7 @@ sdlog_thread(__unused void *arg, __unused wait_result_t wr)
  			from = pos - SDLOG_RING;
  		}
  		int error = 0;
@@ -296,7 +310,7 @@ index acb0ff9..8b1df7e 100644
  		sh = &sd_host;
  		cmd_blksz = BLK;
  		/* dirty ring sectors [from, pos), in at most two runs (wrap) */
-@@ -1483,7 +1641,7 @@ sdlog_thread(__unused void *arg, __unused wait_result_t wr)
+@@ -1483,7 +1654,7 @@ sdlog_thread(__unused void *arg, __unused wait_result_t wr)
  			error = sdlog_write(sdlog.lba, 1, hdr);
  		}
  		sh = &emmc_host;
@@ -305,7 +319,7 @@ index acb0ff9..8b1df7e 100644
  		if (error) {
  			printf("SWEET SDHC: console log write failed (%d), stopping\n", error);
  			return;
-@@ -2627,7 +2785,7 @@ lavender_emmc_read_part(const char *want, uint64_t off, void *dst, uint64_t len)
+@@ -2627,7 +2798,7 @@ lavender_emmc_read_part(const char *want, uint64_t off, void *dst, uint64_t len)
  	if (!sd_host.ready) {
  		return EAGAIN;                  /* the SD root (and the driver's state) first */
  	}
@@ -314,7 +328,7 @@ index acb0ff9..8b1df7e 100644
  	saved = sh;
  	e = emr_init();
  	for (i = 0; !e && i < emr.nparts && strcmp(emr.part[i].name, want) != 0; i++) {
-@@ -2654,7 +2812,7 @@ lavender_emmc_read_part(const char *want, uint64_t off, void *dst, uint64_t len)
+@@ -2654,7 +2825,7 @@ lavender_emmc_read_part(const char *want, uint64_t off, void *dst, uint64_t len)
  		}
  	}
  	sh = saved;
