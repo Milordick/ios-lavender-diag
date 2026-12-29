@@ -95,6 +95,7 @@ static struct sensor {
 	uint32_t framereg;                              /* a picture's length in lines: more for longer exposures */
 	uint32_t mains;                                 /* Hz: lamps pulse twice as often; exposures last whole pulses */
 	uint32_t turned;                                /* 180: the sensor is mounted the other way round */
+	uint32_t keep;                                  /* for tuning: so many raw pictures are kept with a photo (/private/var/sweet-raw-N) */
 	uint32_t full;                                  /* up to this gain a photo is taken with all points */
 } sensors[CHANNELS], *now = &sensors[0];                /* by iOS's channel: 0 back, 2 front; the one in use */
 #define conf (*now)
@@ -139,7 +140,7 @@ settings(void)
 			continue;
 		}
 		if (sscanf(l, "full %u", &conf.full) == 1 || sscanf(l, "frame %x", &conf.framereg) == 1 ||
-		    sscanf(l, "mains %u", &conf.mains) == 1 || sscanf(l, "turned %u", &conf.turned) == 1) {
+		    sscanf(l, "mains %u", &conf.mains) == 1 || sscanf(l, "turned %u", &conf.turned) == 1 || sscanf(l, "keep %u", &conf.keep) == 1) {
 			continue;
 		}
 		double d[10];
@@ -552,7 +553,7 @@ static double means[3];                                 /* measured, over black,
 /* a developed picture: brightness, and colours (Cb, Cr) for each point, or in a photo for each 2 x 2 points */
 struct picture { uint8_t *luma, *chroma; uint32_t w, h; bool photo; };
 /* how to develop: factors of the colours and matrix (1024 = 1), places of the colours in a square of 2 x 2 points */
-struct look { int32_t gains[3], matrix[9]; int at_red, at_blue, at_g0, at_g1; };
+struct look { int32_t gains[3], matrix[9]; int at_red, at_blue, at_g0, at_g1; double noise; };   /* variance of the noise = noise * (level over black + DARK) */
 static struct look look;
 static double digital = 1;                              /* when the sensor can do no more */
 
@@ -690,12 +691,145 @@ develop(const uint8_t *raw, uint32_t w, uint32_t h, uint32_t stride, struct pict
  * point's own colour; red and blue from their difference to green, which changes slowly. A few lines at a time, so that they stay in
  * the processor's cache. Beyond the edges the picture is mirrored: the pattern of colours goes on.
  */
-#define ROWS 32
-#define EDGE 4                                          /* points beside a line; 3 lines above and below */
+#define ROWS 64
+#define EDGE 14                                         /* points beside a line */
+#define MORE 11                                         /* lines above and below: 4 for the developing, 7 for the noise */
 static uint32_t
 mirrored(int32_t y, uint32_t h)
 {
 	return (uint32_t)(y < 0 ? -y : y >= (int32_t)h ? 2 * (int32_t)h - 2 - y : y);
+}
+
+/*
+ * Less noise, before the colours are made. Each point becomes the mean of those with its colour around it (5 x 5 of them), as far as
+ * the picture there is as bright as here. "As bright" is judged on a blurred picture (1 2 1 both ways: all colours have the same
+ * share in it wherever it stands, and its noise is 3/8 of a point's) and by the noise the sensor has at that brightness.
+ */
+#define DARK 10
+static int
+smaller(const void *a, const void *b)
+{
+	const float x = *(const float *)a, y = *(const float *)b;
+	return x < y ? -1 : x > y;
+}
+
+/*
+ * How noisy a raw picture is, from itself: points of one colour in a row, how far the middle one is from the mean of the others, in
+ * squares of 32 points. Most of that is the picture where it has detail, so the flattest squares count (the 15th of 100; by chance
+ * they are about an eighth below the mean).
+ */
+static double
+noise_of(const uint8_t *raw, uint32_t w, uint32_t h, uint32_t stride)
+{
+	enum { S = 32 };
+	const uint32_t step = w / 48 / 4 * 4, nx = (w - 48) / step, ny = (h - 48) / step;
+	float *v = malloc(sizeof(float) * nx * ny);
+	uint32_t n = 0;
+	for (uint32_t b = 0; v != NULL && b < nx * ny; b++) {
+		const uint32_t x0 = 8 + b % nx * step, y0 = 8 + b / nx * step + b % 2;
+		uint16_t l[S + 8];
+		uint64_t sum = 0, level = 0;
+		for (uint32_t y = 0; y < S; y += 2) {
+			unpack(l, raw + (size_t)(y0 + y) * stride + x0 / 4 * 5, S + 8);
+			for (uint32_t x = 2; x < S + 2; x++) {
+				const int32_t d = l[x - 2] - 2 * l[x] + l[x + 2];
+				sum += (uint64_t)(d * d);
+				level += l[x];
+			}
+		}
+		const double at = level / (S * S / 2.0) - BLACK;
+		if (at > 10 && at < 700) {
+			v[n++] = (float)(sum / 6.0 / (S * S / 2.0) / (at + DARK));
+		}
+	}
+	double is = 0;
+	if (n >= 20) {
+		qsort(v, n, sizeof(*v), smaller);
+		is = v[n * 15 / 100] * 1.13;
+	}
+	free(v);
+	return is;
+}
+
+/* a point far beyond all eight around it that have its colour is an accident */
+static void
+tame(uint16_t *restrict o, const uint16_t *restrict l, size_t row, int32_t from, int32_t to)
+{
+	const uint16_t *restrict u = l - 2 * row, *restrict d = l + 2 * row;
+#define MAX(a, b) ((a) > (b) ? (a) : (b))
+#define MIN(a, b) ((a) < (b) ? (a) : (b))
+	for (int32_t x = from; x < to; x++) {
+		const uint16_t hi = MAX(MAX(MAX(l[x - 2], l[x + 2]), MAX(u[x], d[x])), MAX(MAX(u[x - 2], u[x + 2]), MAX(d[x - 2], d[x + 2])));
+		const uint16_t lo = MIN(MIN(MIN(l[x - 2], l[x + 2]), MIN(u[x], d[x])), MIN(MIN(u[x - 2], u[x + 2]), MIN(d[x - 2], d[x + 2])));
+		o[x] = MIN(l[x], (uint16_t)(hi + 4)) > lo ? MIN(l[x], (uint16_t)(hi + 4)) : lo;
+	}
+}
+
+#define SAME 3.0                                        /* so many times the noise of the blurred picture is another brightness */
+static void
+calm(uint16_t *restrict o, const uint16_t *restrict l, const uint16_t *restrict b, size_t row, const uint16_t *reach, int32_t from, int32_t to)
+{
+	enum { N = 256 };
+	int32_t sum[N], all[N];
+	uint16_t t[N];
+	for (int32_t x0 = from; x0 < to; x0 += N) {
+		const int32_t n = to - x0 < N ? to - x0 : N;
+		const uint16_t *restrict p = l + x0, *restrict q = b + x0;
+		for (int32_t i = 0; i < n; i++) {
+			t[i] = reach[q[i] >> 4];
+			all[i] = t[i] + 1;
+			sum[i] = 0;
+		}
+		for (int32_t dy = -4; dy <= 4; dy += 2) {
+			for (int32_t dx = -4; dx <= 4; dx += 2) {
+				if (dx == 0 && dy == 0) {
+					continue;
+				}
+				const uint16_t *restrict pp = p + dy * (ptrdiff_t)row + dx, *restrict qq = q + dy * (ptrdiff_t)row + dx;
+				for (int32_t i = 0; i < n; i++) {
+					const int16_t d = (int16_t)(q[i] - qq[i]), e = (int16_t)(d < 0 ? -d : d), left = (int16_t)(t[i] - e), k = left > 0 ? left : 0;
+					all[i] += k;
+					sum[i] += k * (int16_t)(pp[i] - p[i]);
+				}
+			}
+		}
+		for (int32_t i = 0; i < n; i++) {
+			o[x0 + i] = (uint16_t)(p[i] + (int32_t)__builtin_floorf((float)sum[i] / (float)all[i] + 0.5f));
+		}
+	}
+}
+
+/* green, sharper: what it has over its surroundings is made larger, except as much as noise has; not far beyond its neighbours */
+#define SHARPER 1.2f
+static void
+sharpen(uint16_t *restrict o, const uint16_t *restrict g, size_t row_, const uint8_t *rest, uint32_t w)
+{
+	const ptrdiff_t row = (ptrdiff_t)row_;
+	enum { N = 256 };
+	int16_t c[N];
+	for (uint32_t x0 = 0; x0 < w; x0 += N) {
+		const uint32_t n = w - x0 < N ? w - x0 : N;
+		const uint16_t *restrict p = g + x0, *restrict u = p - row, *restrict d = p + row, *restrict uu = u - row, *restrict dd = d + row;
+		for (uint32_t i = 0; i < n; i++) {
+			c[i] = rest[p[i] & 1023];
+		}
+		for (int32_t i = 0; i < (int32_t)n; i++) {
+			const int32_t near = u[i] + d[i] + p[i - 1] + p[i + 1], corner = u[i - 1] + u[i + 1] + d[i - 1] + d[i + 1];
+			const int32_t far = uu[i] + dd[i] + p[i - 2] + p[i + 2];
+			const int32_t over = (12 * p[i] - 2 * near - corner + 0 * far) * 1 + (4 * p[i] - far);      /* 16 times */
+			const int32_t a = over < 0 ? -over : over, b = a - 4 * c[i] > 0 ? a - 4 * c[i] : 0;
+			const int32_t v = (int32_t)((float)(over < 0 ? -b : b) * (SHARPER / 16));
+			int32_t lo = p[i] < u[i] ? p[i] : u[i], hi = p[i] > u[i] ? p[i] : u[i];
+			lo = lo < d[i] ? lo : d[i];
+			hi = hi > d[i] ? hi : d[i];
+			lo = lo < p[i - 1] ? lo : p[i - 1];
+			hi = hi > p[i - 1] ? hi : p[i - 1];
+			lo = lo < p[i + 1] ? lo : p[i + 1];
+			hi = hi > p[i + 1] ? hi : p[i + 1];
+			const int32_t some = (hi - lo) / 4, z = p[i] + v;
+			o[x0 + (uint32_t)i] = (uint16_t)within(z < lo - some ? lo - some : z > hi + some ? hi + some : z);
+		}
+	}
 }
 
 static bool
@@ -706,40 +840,74 @@ develop_photo(const uint8_t *raw, uint32_t w, uint32_t h, uint32_t stride, const
 	p->w = w;
 	p->h = h;
 	p->photo = true;
+	uint16_t reach_[1024];
+	uint8_t rest_[1024];
+	for (int i = 0; i < 1024; i++) {
+		const double level = i > BLACK ? i - BLACK : 0, noise = sqrt(k->noise * (level + DARK));
+		reach_[i] = (uint16_t)(16 * SAME * 0.375 * noise + 0.5);
+		rest_[i] = (uint8_t)(noise < 31 ? 8 * noise : 255);     /* of what is left, an eighth of it */
+	}
+	const uint16_t *reach = reach_;
+	const uint8_t *rest = rest_;
+	const bool less = k->noise > 0;
 	dispatch_apply((h + ROWS - 1) / ROWS, dispatch_get_global_queue(QOS_CLASS_USER_INITIATED, 0), ^(size_t piece) {
 		const int32_t first = (int32_t)piece * ROWS, last = first + ROWS < (int32_t)h ? first + ROWS : (int32_t)h;
-		uint16_t *lines = malloc(2ul * row * (ROWS + 6 + ROWS + 2) + 4ul * row);
+		uint16_t *lines = malloc(2ul * row * (4 * (ROWS + 2 * MORE) + ROWS + 4) + 6ul * row);
 		if (lines == NULL) {
 			ok = false;
 			return;
 		}
-		uint16_t *greens = lines + (size_t)row * (ROWS + 6), *mix = greens + (size_t)row * (ROWS + 2);
-#define LINE(y)  (lines + (size_t)((y) - first + 3) * row + EDGE)
-#define GREEN(y) (greens + (size_t)((y) - first + 1) * row + EDGE)
-		for (int32_t y = first - 3; y < last + 3; y++) {
-			uint16_t *l = LINE(y);
+		uint16_t *blurred = lines + (size_t)row * (ROWS + 2 * MORE), *quiet = blurred + (size_t)row * (ROWS + 2 * MORE);
+		uint16_t *tamed = quiet + (size_t)row * (ROWS + 2 * MORE), *greens = tamed + (size_t)row * (ROWS + 2 * MORE), *mix = greens + (size_t)row * (ROWS + 4);
+#define RAW(y)   (lines + (size_t)((y) - first + MORE) * row + EDGE)
+#define TAME(y)  (tamed + (size_t)((y) - first + MORE) * row + EDGE)
+#define BLUR(y)  (blurred + (size_t)((y) - first + MORE) * row + EDGE)
+#define LINE(y)  ((less ? quiet : lines) + (size_t)((y) - first + MORE) * row + EDGE)
+#define GREEN(y) (greens + (size_t)((y) - first + 2) * row + EDGE)
+		for (int32_t y = first - MORE; y < last + MORE; y++) {
+			uint16_t *l = RAW(y);
 			unpack(l, raw + (size_t)mirrored(y, h) * stride, w);
 			for (uint32_t x = 1; x <= EDGE; x++) {
 				l[-(int32_t)x] = l[x];
 				l[w - 1 + x] = l[w - 1 - x];
 			}
 		}
-		for (int32_t y = first - 1; y < last + 1; y++) {
+		for (int32_t y = first - MORE + 2; less && y < last + MORE - 2; y++) {
+			tame(TAME(y), RAW(y), row, -EDGE + 2, (int32_t)w + EDGE - 2);
+		}
+		for (int32_t y = first - MORE + 3; less && y < last + MORE - 3; y++) {
+			const uint16_t *restrict l = TAME(y), *restrict u = TAME(y - 1), *restrict d = TAME(y + 1);
+			uint16_t *restrict b = BLUR(y);
+			for (int32_t x = -EDGE + 3; x < (int32_t)w + EDGE - 3; x++) {   /* 16 times */
+				b[x] = (uint16_t)(4 * l[x] + 2 * (l[x - 1] + l[x + 1] + u[x] + d[x]) + u[x - 1] + u[x + 1] + d[x - 1] + d[x + 1]);
+			}
+		}
+		for (int32_t y = first - 4; less && y < last + 4; y++) {
+			calm(LINE(y), TAME(y), BLUR(y), row, reach, -6, (int32_t)w + 6);
+		}
+		for (int32_t y = first - 2; y < last + 2; y++) {
 			const uint16_t *restrict l = LINE(y), *restrict u = LINE(y - 1), *restrict d = LINE(y + 1), *restrict uu = LINE(y - 2), *restrict dd = LINE(y + 2);
 			uint16_t *restrict o = GREEN(y);
 			const int32_t green = (y & 1) ? k->at_g1 % 2 : k->at_g0;
-			for (int32_t x = -2; x < (int32_t)w + 2; x++) {
+			for (int32_t x = -3; x < (int32_t)w + 3; x++) {
 				const int32_t ch = 2 * l[x] - l[x - 2] - l[x + 2], cv = 2 * l[x] - uu[x] - dd[x];
 				const int32_t eh = abs(l[x - 1] - l[x + 1]) + abs(ch), ev = abs(u[x] - d[x]) + abs(cv);
 				const int32_t vh = (l[x - 1] + l[x + 1]) * 2 + ch, vv = (u[x] + d[x]) * 2 + cv;         /* four times */
 				const int32_t v = within((eh < ev ? 2 * vh : ev < eh ? 2 * vv : vh + vv) >> 3);
-				o[x] = (uint16_t)((x & 1) == green ? l[x] : v);
+				/* the greens beside red and those beside blue differ a little: halfway to the four around, if they are near */
+				const int32_t to = (u[x - 1] + u[x + 1] + d[x - 1] + d[x + 1] + 2) / 4 - l[x], far = to < 0 ? -to : to;
+				const int32_t same = l[x] + (less && far * 8 <= rest[l[x] & 1023] ? to / 2 : 0);
+				o[x] = (uint16_t)((x & 1) == green ? same : v);
 			}
 		}
-		uint16_t *c[2] = { mix, mix + row };
+		uint16_t *c[2] = { mix, mix + row }, *crisp = mix + 2 * row;
 		uint8_t o[3][WIDEST], half[3][WIDEST / 2];
 		for (int32_t y = first; y < last; y++) {
 			const uint16_t *restrict g = GREEN(y);
+			if (less) {
+				sharpen(crisp, g, row, rest, w);
+				g = crisp;
+			}
 			for (int q = 0; q < 2; q++) {           /* red, blue */
 				const int at = q ? k->at_blue : k->at_red;
 				const int32_t px = at % 2, a = (y & 1) == at / 2 ? y : y - 1, b = (y & 1) == at / 2 ? y : y + 1;
@@ -762,6 +930,9 @@ develop_photo(const uint8_t *raw, uint32_t w, uint32_t h, uint32_t stride, const
 				colour(p->chroma + (size_t)y / 2 * w, half[0], half[1], half[2], w / 2);
 			}
 		}
+#undef RAW
+#undef BLUR
+#undef TAME
 #undef LINE
 #undef GREEN
 		free(lines);
@@ -1230,22 +1401,74 @@ arrived(uint32_t ms, uint64_t *when)
 	return e;
 }
 
-/* another mode of the running sensor: it stops at the end of a picture, the receiver stays as it is */
-static bool
-change(const struct mode *from, const struct mode *m, uint32_t ping, uint32_t pong)
+/*
+ * The receiver writes two pictures in turn. As soon as one is done its place is changed for the one longest unused, so that a picture
+ * stays whole for as many more as there are places over two.
+ */
+enum { PLACES = 6 };
+static struct { uint32_t n, size, at[2], next; } ring;
+
+static void
+places(const struct mode *m, uint32_t n)
 {
-	const struct reg go = { 0x100, conf.wide == 2 ? 0x100 : 1, 0 }, halt = { 0x100, 0, 0 };
+	ring.size = row_of(m) * m->h;
+	ring.n = memory_size / ring.size;
+	ring.n = ring.n > n ? n : ring.n;
+	ring.at[0] = 0;
+	ring.at[1] = ring.n > 1 ? 1 : 0;
+	ring.next = ring.n > 2 ? 2 : 0;
+}
+
+/* the picture that is done; done: which of the two it was */
+static const uint8_t *
+picture_done(uint32_t *done)
+{
+	const uint32_t half = rd(FRONT + 0x338) & 1 ? 0 : 1, at = ring.at[half];
+	if (ring.n > 2) {
+		WR(FRONT + (half ? 0xac : 0xa4), memory_pa + ring.next * ring.size);
+		ring.at[half] = ring.next;
+		do {
+			ring.next = (ring.next + 1) % ring.n;
+		} while (ring.next == ring.at[0] || ring.next == ring.at[1]);
+	}
+	IOConnectCallScalarMethod(cam, 4, (uint64_t[]){ at * ring.size, ring.size }, 2, NULL, NULL);
+	*done = half;
+	return memory + at * ring.size;
+}
+
+static void
+forget_done(void)
+{
+	WR(FRONT + 0x64, DONE, FRONT + 0x58, 1);
+}
+
+/* stops the sensor, which ends its picture first */
+static bool
+halt(void)
+{
+	const struct reg off = { 0x100, 0, 0 };
 	uint64_t when;
-	bool ok = i2c(&halt, 1);
-	(void)arrived(150, &when);
+	forget_done();
+	const bool ok = i2c(&off, 1);
+	(void)arrived(100, &when);
 	usleep(3000);
+	return ok;
+}
+
+/* another mode of the stopped sensor; the receiver stays as it is */
+static bool
+change(const struct mode *from, const struct mode *m, uint32_t n)
+{
+	const struct reg go = { 0x100, conf.wide == 2 ? 0x100 : 1, 0 };
 	if (m->kbit != from->kbit) {
 		for (uint32_t k = 0; k <= conf.lanes; k++) {
 			WR(0xc824000 + 0x1000 * conf.port + 0x100 * (k < conf.lanes ? 2 * k : 7) + 8, settle(m));
 		}
 	}
-	WR(FRONT + 0xa4, ping, FRONT + 0xac, pong, FRONT + 0x80, 1, FRONT + 0x4ac, 2, FRONT + 0x64, DONE, FRONT + 0x58, 1);
-	ok = ok && i2c(m->r, m->n);
+	places(m, n);
+	WR(FRONT + 0xa4, memory_pa + ring.at[0] * ring.size, FRONT + 0xac, memory_pa + ring.at[1] * ring.size, FRONT + 0x80, 1, FRONT + 0x4ac, 2);
+	forget_done();
+	const bool ok = i2c(m->r, m->n);
 	if (lines != 0) {
 		set_exposure(m, lines, gain);
 	}
@@ -1275,6 +1498,31 @@ mean_of(const uint8_t *raw, const struct mode *m)
  */
 static _Atomic bool developing;
 
+/* raw pictures to files, for tuning on a computer */
+static uint32_t keeping;
+static void
+keep_raw(const uint8_t *raw, const struct mode *m, uint32_t n)
+{
+	const uint32_t size = row_of(m) * m->h, w = m->w, h = m->h, l = lines, g = gain;
+	uint8_t *c = malloc(size);
+	if (c == NULL) {
+		return;
+	}
+	memcpy(c, raw, size);
+	const double r = balance[0], b = balance[2], d = digital;
+	dispatch_async(dispatch_get_global_queue(QOS_CLASS_UTILITY, 0), ^{
+		char name[64];
+		snprintf(name, sizeof(name), "/private/var/sweet-raw-%u", n);
+		FILE *f = fopen(name, "wb");
+		if (f != NULL) {
+			(void)fwrite(c, 1, size, f);
+			fclose(f);
+		}
+		say("raw %u: %u x %u, %u lines, gain %x x %.2f, white %.3f %.3f", n, w, h, l, g, d, r, b);
+		free(c);
+	});
+}
+
 static void
 photo(const struct mode *m, const uint8_t *raw, uint32_t number, uint64_t when)
 {
@@ -1285,7 +1533,8 @@ photo(const struct mode *m, const uint8_t *raw, uint32_t number, uint64_t when)
 	double after = before;
 	uint32_t looked = 0;
 	if (all) {
-		(void)change(m, f, memory_pa, memory_pa);
+		(void)halt();
+		(void)change(m, f, 1);
 		for (; looked < 3; looked++) {
 			if (arrived(400, &when) != 0) {
 				say("photo: no picture in the mode with all points");
@@ -1299,9 +1548,15 @@ photo(const struct mode *m, const uint8_t *raw, uint32_t number, uint64_t when)
 			}
 			after = v;
 		}
+		(void)halt();                   /* with a last picture, over the one looked at */
+		IOConnectCallScalarMethod(cam, 4, (uint64_t[]){ 0, row_of(f) * f->h }, 2, NULL, NULL);
 		raw = memory;
 	}
 	const struct mode *u = all && after != 0 ? f : m;
+	if (conf.keep != 0) {
+		keep_raw(raw, u, 0);
+		keeping = 1;
+	}
 	const uint32_t size = row_of(u) * u->h;
 	uint8_t *copy = all && after == 0 ? NULL : malloc(size);
 	struct picture p = { malloc(u->w * u->h), malloc(u->w * u->h / 2), 0, 0, true };
@@ -1310,7 +1565,7 @@ photo(const struct mode *m, const uint8_t *raw, uint32_t number, uint64_t when)
 	}
 	const uint64_t t1 = clock_gettime_nsec_np(CLOCK_UPTIME_RAW);
 	if (all) {
-		(void)change(f, m, memory_pa, memory_pa + row_of(m) * m->h);
+		(void)change(f, m, PLACES);
 	}
 	if (copy == NULL || p.luma == NULL || p.chroma == NULL) {
 		say("photo: no memory");
@@ -1326,6 +1581,7 @@ photo(const struct mode *m, const uint8_t *raw, uint32_t number, uint64_t when)
 	for (int i = 0; i < 3; i++) {
 		k.gains[i] = (int32_t)(k.gains[i] * by);
 	}
+	k.noise = noise_of(copy, u->w, u->h, row_of(u));
 	const uint64_t t2 = clock_gettime_nsec_np(CLOCK_UPTIME_RAW);
 	const uint32_t w = u->w, h = u->h, row = row_of(u);
 	const bool turned = conf.turned != 0;
@@ -1339,8 +1595,8 @@ photo(const struct mode *m, const uint8_t *raw, uint32_t number, uint64_t when)
 			}
 			const uint64_t t4 = clock_gettime_nsec_np(CLOCK_UPTIME_RAW);
 			finished(number, when, &q);
-			say("photo of %u x %u: brightness %.0f, preview's %.0f; %u looks; taken in %.0f ms, back in %.0f, developed in %.0f, written in %.0f", w, h,
-			    after, before, looked, (t1 - t0) / 1e6, (t2 - t1) / 1e6, (t4 - t3) / 1e6, (clock_gettime_nsec_np(CLOCK_UPTIME_RAW) - t4) / 1e6);
+			say("photo of %u x %u: brightness %.0f, preview's %.0f; %u looks; taken in %.0f ms, back in %.0f, developed in %.0f, written in %.0f; noise %.3f", w, h,
+			    after, before, looked, (t1 - t0) / 1e6, (t2 - t1) / 1e6, (t4 - t3) / 1e6, (clock_gettime_nsec_np(CLOCK_UPTIME_RAW) - t4) / 1e6, k.noise);
 		}
 		free(copy);
 		free(q.luma);
@@ -1372,8 +1628,9 @@ run(const struct mode *m)
 	sensor_power(true);
 	lines = gain = 0;
 	receive();
+	places(m, PLACES);
 	receiver_on(m, memory_pa, memory_pa + size);
-	const struct reg first = conf.init[0], go = { 0x100, conf.wide == 2 ? 0x100 : 1, 0 }, halt = { 0x100, 0, 0 };
+	const struct reg first = conf.init[0], go = { 0x100, conf.wide == 2 ? 0x100 : 1, 0 };
 	bool ok = i2c(&first, 1) && usleep(10000) == 0 && i2c(conf.init + 1, conf.ninit - 1) && i2c(m->r, m->n) && i2c(&go, 1);
 	say("sensor of channel %u started: %s", (uint32_t)(now - sensors), ok ? "yes" : "no");
 	for (uint32_t i = 0; ok && i < conf.nlens; i++) {
@@ -1404,10 +1661,9 @@ run(const struct mode *m)
 			}
 			continue;
 		}
-		const uint32_t done = rd(FRONT + 0x338) & 1 ? 0 : 1;
-		IOConnectCallScalarMethod(cam, 4, (uint64_t[]){ done * size, size }, 2, NULL, NULL);
+		uint32_t done;
+		const uint8_t *raw = picture_done(&done);
 		const uint64_t t0 = clock_gettime_nsec_np(CLOCK_UPTIME_RAW);
-		const uint8_t *raw = memory + done * size;
 		develop(raw, m->w, m->h, stride, &p);
 		if (conf.turned != 0) {
 			turn(&p);
@@ -1425,6 +1681,11 @@ run(const struct mode *m)
 		const uint64_t t1 = clock_gettime_nsec_np(CLOCK_UPTIME_RAW);
 		finished(number, when, &p);
 		const uint64_t t2 = clock_gettime_nsec_np(CLOCK_UPTIME_RAW);
+		if (keeping != 0 && keeping < conf.keep) {
+			keep_raw(raw, m, keeping++);
+		} else {
+			keeping = 0;
+		}
 		if (!developing && focus.state == 0 && photo_wanted()) {
 			photo(m, raw, number, when);
 		} else {
@@ -1440,7 +1701,7 @@ run(const struct mode *m)
 		}
 		number++;
 	}
-	(void)i2c(&halt, 1);
+	(void)halt();
 	receiver_off();
 	sensor_power(false);
 	say("camera off after %u pictures", number);
