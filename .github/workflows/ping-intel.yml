@@ -1,0 +1,13 @@
+name: ping-intel
+on:
+  push:
+    branches: [ping-intel]
+jobs:
+  i:
+    runs-on: macos-15-intel
+    steps:
+      - run: sw_vers; uname -m
+  u:
+    runs-on: ubuntu-latest
+    steps:
+      - run: uname -a
