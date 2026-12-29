@@ -1,0 +1,13 @@
+diff --git a/bsd/dev/sweet_usb.c b/bsd/dev/sweet_usb.c
+index 14ec3e6..0c12226 100644
+--- a/bsd/dev/sweet_usb.c
++++ b/bsd/dev/sweet_usb.c
+@@ -6578,6 +6578,8 @@ adsp_card_thread(void *arg __unused, wait_result_t wr __unused)
+ 	if (rootvnode == NULLVP || adsp.state != 0) {
+ 		return;
+ 	}
++	printf("SWEET TR5: adsp_card thread skipped (noadsp test build)\n");
++	return;
+ 	printf("SWEET TR4: adsp_card kalloc ->\n");
+ 	uint8_t *b = kalloc_data(CHUNK, Z_WAITOK);
+ 	printf("SWEET TR4: adsp_card kalloc <- %p\n", b);
