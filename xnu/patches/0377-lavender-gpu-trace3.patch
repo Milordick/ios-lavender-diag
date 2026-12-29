@@ -1,0 +1,232 @@
+diff --git a/bsd/sweet_hfs/core/hfs_readwrite.c b/bsd/sweet_hfs/core/hfs_readwrite.c
+--- a/bsd/sweet_hfs/core/hfs_readwrite.c
++++ b/bsd/sweet_hfs/core/hfs_readwrite.c
+@@ -3714,6 +3714,12 @@
+ 		return error;
+ #endif
+ 	
++	{
++		extern void proc_selfname(char *, int);
++		char trn[32];
++		proc_selfname(trn, sizeof(trn));
++		if (strcmp(trn, "sweet-gputest") == 0) printf("SWEET TR3: hfs_strategy -> buf_strategy\n");
++	}
+ 	error = buf_strategy(VTOHFS(vp)->hfs_devvp, ap);
+ 	{
+ 		extern void proc_selfname(char *, int);
+diff --git a/bsd/dev/sweet_sdhc.c b/bsd/dev/sweet_sdhc.c
+index 80820e3..b33d580 100644
+--- a/bsd/dev/sweet_sdhc.c
++++ b/bsd/dev/sweet_sdhc.c
+@@ -1128,6 +1128,7 @@ sdp_strategy(buf_t bp)
+ 	uint64_t part_bytes = sdp.nsect * BLK;
+ 
+ 	bool rd = (buf_flags(bp) & B_READ) != 0;
++	if (tr2_me()) printf("SWEET TR3: sdp enter blkno %#llx count %u rd %d\n", (long long)buf_blkno(bp), count, rd);
+ 
+ 	buf_setresid(bp, count);
+ 	if (!rd && !sdp.rw) {
+@@ -1141,11 +1142,16 @@ sdp_strategy(buf_t bp)
+ 	if (count == 0) {
+ 		goto done;
+ 	}
++	if (tr2_me()) printf("SWEET TR3: sdp -> buf_map\n");
+ 	if (buf_map(bp, &vaddr)) {
+ 		error = EIO;
++		if (tr2_me()) printf("SWEET TR3: sdp buf_map failed\n");
+ 		goto done;
+ 	}
++	if (tr2_me()) printf("SWEET TR3: sdp <- buf_map va %p\n", vaddr);
++	if (tr2_me()) printf("SWEET TR3: sdp -> sdhc lock\n");
+ 	lck_mtx_lock(&sweet_sdhc_lock);
++	if (tr2_me()) printf("SWEET TR3: sdp sdhc locked\n");
+ 	sh = &sd_host;
+ 	cmd_blksz = BLK;
+ 	for (uint32_t done = 0; done < count;) {
+@@ -1192,6 +1198,7 @@ done:
+ 	if (error) {
+ 		buf_seterror(bp, error);
+ 	}
++	if (tr2_me()) printf("SWEET TR3: sdp done error %d\n", error);
+ 	buf_biodone(bp);
+ }
+ 
+diff --git a/bsd/miscfs/specfs/spec_vnops.c b/bsd/miscfs/specfs/spec_vnops.c
+index 4ab3ef3..5809457 100644
+--- a/bsd/miscfs/specfs/spec_vnops.c
++++ b/bsd/miscfs/specfs/spec_vnops.c
+@@ -2442,6 +2442,16 @@ int upl_get_cached_tier(void *);
+ #if CONFIG_PHYS_WRITE_ACCT
+ extern thread_t pm_sync_thread;
+ #endif /* CONFIG_PHYS_WRITE_ACCT */
++static int tr3_me(void)
++{
++	extern void proc_selfname(char *, int);
++	extern int strcmp(const char *, const char *);
++	char n[32];
++	n[0] = 0;
++	proc_selfname(n, sizeof(n));
++	return strcmp(n, "sweet-gputest") == 0;
++}
++
+ 
+ int
+ spec_strategy(struct vnop_strategy_args *ap)
+@@ -2466,6 +2476,7 @@ spec_strategy(struct vnop_strategy_args *ap)
+ #endif /* CONFIG_DELAY_IDLE_SLEEP */
+ 
+ 	bp = ap->a_bp;
++	if (tr3_me()) printf("SWEET TR3: spec_strategy enter bcount %u flags %#x\n", buf_count(bp), buf_flags(bp));
+ 	bdev = buf_device(bp);
+ 	mp = buf_vnode(bp)->v_mount;
+ 	bap = &bp->b_attr;
+@@ -2668,7 +2679,9 @@ spec_strategy(struct vnop_strategy_args *ap)
+ 
+ 	typedef int strategy_fcn_ret_t(struct buf *bp);
+ 
++	if (tr3_me()) printf("SWEET TR3: spec_strategy -> d_strategy\n");
+ 	strategy_ret = (*(strategy_fcn_ret_t*)bdevsw[major(bdev)].d_strategy)(bp);
++	if (tr3_me()) printf("SWEET TR3: spec_strategy <- d_strategy ret %d\n", strategy_ret);
+ 
+ #pragma clang diagnostic pop
+ 
+diff --git a/bsd/vfs/vfs_bio.c b/bsd/vfs/vfs_bio.c
+index f7658c8..ff85cc6 100644
+--- a/bsd/vfs/vfs_bio.c
++++ b/bsd/vfs/vfs_bio.c
+@@ -1407,6 +1407,16 @@ buf_strategy_fragmented(vnode_t devvp, buf_t bp, off_t f_offset, size_t contig_b
+  * struct vnop_strategy_args {
+  *      struct buf *a_bp;
+  * } *ap;
++static int tr3_me(void)
++{
++	extern void proc_selfname(char *, int);
++	extern int strcmp(const char *, const char *);
++	char n[32];
++	n[0] = 0;
++	proc_selfname(n, sizeof(n));
++	return strcmp(n, "sweet-gputest") == 0;
++}
++
+  */
+ errno_t
+ buf_strategy(vnode_t devvp, void *ap)
+@@ -1415,6 +1425,7 @@ buf_strategy(vnode_t devvp, void *ap)
+ 	vnode_t vp = bp->b_vp;
+ 	int     bmap_flags;
+ 	errno_t error;
++	if (tr3_me()) printf("SWEET TR3: buf_strategy enter bcount %u flags %#x\n", buf_count(bp), buf_flags(bp));
+ #if CONFIG_DTRACE
+ 	int dtrace_io_start_flag = 0;    /* We only want to trip the io:::start
+ 	                                  * probe once, with the true physical
+@@ -1559,7 +1570,9 @@ buf_strategy(vnode_t devvp, void *ap)
+ 	 * physical block mapping
+ 	 */
+ 	bp->b_vnop_vp = devvp;
++	if (tr3_me()) printf("SWEET TR3: buf_strategy -> devvp\n");
+ 	error = VOCALL(devvp->v_op, VOFFSET(vnop_strategy), ap);
++	if (tr3_me()) printf("SWEET TR3: buf_strategy <- devvp error %d\n", error);
+ 	bp->b_vnop_vp = NULLVP;
+ 	DTRACE_FSINFO(strategy, vnode_t, vp);
+ 	return error;
+diff --git a/osfmk/vm/vm_pageout.c b/osfmk/vm/vm_pageout.c
+index 7344652..c801e52 100644
+--- a/osfmk/vm/vm_pageout.c
++++ b/osfmk/vm/vm_pageout.c
+@@ -7160,6 +7160,16 @@ done:
+  *
+  * JMM - This should just be doable through the standard
+  * vm_map_enter() API.
++static int tr3_me(void)
++{
++	extern void proc_selfname(char *, int);
++	extern int strcmp(const char *, const char *);
++	char n[32];
++	n[0] = 0;
++	proc_selfname(n, sizeof(n));
++	return strcmp(n, "sweet-gputest") == 0;
++}
++
+  */
+ kern_return_t
+ vm_map_enter_upl_range(
+@@ -7181,6 +7191,7 @@ vm_map_enter_upl_range(
+ 	vm_map_t                vector_upl_submap = NULL;
+ 	upl_offset_t            subupl_offset = 0;
+ 	upl_size_t              subupl_size = 0;
++	if (tr3_me()) printf("SWEET TR3: upl_range enter upl %p flags %#x u_size %u\n", upl, upl ? upl->flags : 0, upl ? upl->u_size : 0);
+ 
+ 	if (upl == UPL_NULL) {
+ 		return KERN_INVALID_ARGUMENT;
+@@ -7226,7 +7237,9 @@ vm_map_enter_upl_range(
+ 		vector_upl_set_submap(vector_upl, vector_upl_submap, vector_upl_dst_addr);
+ 		curr_upl = 0;
+ 	} else {
++		if (tr3_me()) printf("SWEET TR3: upl -> upl_lock\n");
+ 		upl_lock(upl);
++		if (tr3_me()) printf("SWEET TR3: upl locked\n");
+ 	}
+ 
+ process_upl_to_enter:
+@@ -7253,6 +7266,7 @@ process_upl_to_enter:
+ 		}
+ 	}
+ 
++	if (tr3_me()) printf("SWEET TR3: upl shadow check flags %#x mapobj %p\n", upl->flags, upl->map_object);
+ 	if ((!(upl->flags & UPL_SHADOWED)) &&
+ 	    ((upl->flags & UPL_HAS_BUSY) ||
+ 	    !((upl->flags & (UPL_DEVICE_MEMORY | UPL_IO_WIRE)) || (upl->map_object->phys_contiguous)))) {
+@@ -7281,13 +7295,16 @@ process_upl_to_enter:
+ 		new_offset = 0;
+ 
+ 		upl->flags |= UPL_SHADOWED;
++		if (tr3_me()) printf("SWEET TR3: upl shadow start size %u\n", (unsigned)size);
+ 
+ 		while (size) {
+ 			pg_num = (unsigned int) (new_offset / PAGE_SIZE);
+ 			assert(pg_num == new_offset / PAGE_SIZE);
+ 
+ 			if (bitmap_test(upl->lite_list, pg_num)) {
++				if (tr3_me()) printf("SWEET TR3: upl shadow grab pg %u\n", pg_num);
+ 				alias_page = vm_page_grab_fictitious(TRUE);
++				if (tr3_me()) printf("SWEET TR3: upl shadow got pg %u\n", pg_num);
+ 
+ 				vm_object_lock(object);
+ 
+@@ -7356,10 +7373,12 @@ process_upl_to_enter:
+ 		/*
+ 		 * NEED A UPL_MAP ALIAS
+ 		 */
++		if (tr3_me()) printf("SWEET TR3: upl -> vm_map_enter size %u offset %lld\n", (unsigned)size, (long long)offset);
+ 		kr = vm_map_enter(map, dst_addr, (vm_map_size_t)size, (vm_map_offset_t) 0,
+ 		    VM_MAP_KERNEL_FLAGS_DATA_ANYWHERE(.vm_tag = VM_KERN_MEMORY_OSFMK),
+ 		    upl->map_object, offset, FALSE,
+ 		    prot_to_map, VM_PROT_ALL, VM_INHERIT_DEFAULT);
++		if (tr3_me()) printf("SWEET TR3: upl <- vm_map_enter kr %d addr %#llx\n", kr, (unsigned long long)*dst_addr);
+ 
+ 		if (kr != KERN_SUCCESS) {
+ 			vm_object_deallocate(upl->map_object);
+@@ -7378,6 +7397,7 @@ process_upl_to_enter:
+ 	upl->u_mapped_size = (upl_size_t) size; /* When we allow multiple submappings of the UPL */
+ 	                                        /* this will have to be an increment rather than */
+ 	                                        /* an assignment. */
++	if (tr3_me()) printf("SWEET TR3: upl pmap loop size %u\n", (unsigned)size);
+ 	vm_object_lock(upl->map_object);
+ 
+ 	for (addr = *dst_addr; size > 0; size -= PAGE_SIZE, addr += PAGE_SIZE) {
+@@ -7402,6 +7422,7 @@ process_upl_to_enter:
+ 		offset += PAGE_SIZE_64;
+ 	}
+ 	vm_object_unlock(upl->map_object);
++	if (tr3_me()) printf("SWEET TR3: upl pmap done\n");
+ 
+ 	/*
+ 	 * hold a reference for the mapping
+@@ -7427,6 +7448,7 @@ process_upl_to_enter:
+ 	}
+ 
+ 	upl_unlock(upl);
++	if (tr3_me()) printf("SWEET TR3: upl_range ok\n");
+ 
+ 	return KERN_SUCCESS;
+ }
