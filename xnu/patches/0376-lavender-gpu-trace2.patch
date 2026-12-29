@@ -1,0 +1,287 @@
+diff --git a/bsd/sweet_hfs/core/hfs_readwrite.c b/bsd/sweet_hfs/core/hfs_readwrite.c
+--- a/bsd/sweet_hfs/core/hfs_readwrite.c
++++ b/bsd/sweet_hfs/core/hfs_readwrite.c
+@@ -125,6 +125,14 @@
+ 	int took_truncate_lock = 0;
+ 	int io_throttle = 0;
+ 	int throttled_count = 0;
++	{
++		extern void proc_selfname(char *, int);
++		char trn[32];
++		proc_selfname(trn, sizeof(trn));
++		if (strcmp(trn, "sweet-gputest") == 0) {
++			printf("SWEET TR2: hfs_read enter off %lld resid %lld flags %#x\n", (long long)offset, (long long)start_resid, ap->a_ioflag);
++		}
++	}
+ 
+ 	/* Preflight checks */
+ 	if (!vnode_isreg(vp)) {
+@@ -225,6 +233,12 @@
+ 	/* Protect against a size change. */
+ 	hfs_lock_truncate(cp, HFS_SHARED_LOCK, HFS_LOCK_DEFAULT);
+ 	took_truncate_lock = 1;
++	{
++		extern void proc_selfname(char *, int);
++		char trn[32];
++		proc_selfname(trn, sizeof(trn));
++		if (strcmp(trn, "sweet-gputest") == 0) printf("SWEET TR2: hfs_read trunc-lock got\n");
++	}
+ 
+ 	filesize = fp->ff_size;
+ 	filebytes = (off_t)fp->ff_blocks * (off_t)hfsmp->blockSize;
+@@ -242,7 +256,19 @@
+ 	KERNEL_DEBUG(HFSDBG_READ | DBG_FUNC_START,
+ 		(int)uio_offset(uio), uio_resid(uio), (int)filesize, (int)filebytes, 0);
+ 
++	{
++		extern void proc_selfname(char *, int);
++		char trn[32];
++		proc_selfname(trn, sizeof(trn));
++		if (strcmp(trn, "sweet-gputest") == 0) printf("SWEET TR2: hfs_read -> cluster_read off %lld resid %lld filesize %lld\n", (long long)offset, (long long)start_resid, (long long)filesize);
++	}
+ 	retval = cluster_read(vp, uio, filesize, ap->a_ioflag |io_throttle);
++	{
++		extern void proc_selfname(char *, int);
++		char trn[32];
++		proc_selfname(trn, sizeof(trn));
++		if (strcmp(trn, "sweet-gputest") == 0) printf("SWEET TR2: hfs_read <- cluster_read ret %d\n", retval);
++	}
+ 
+ 	cp->c_touch_acctime = TRUE;
+ 
+@@ -302,6 +328,12 @@
+ 	}
+ 	if (throttled_count)
+ 		throttle_info_reset_window(NULL);
++	{
++		extern void proc_selfname(char *, int);
++		char trn[32];
++		proc_selfname(trn, sizeof(trn));
++		if (strcmp(trn, "sweet-gputest") == 0) printf("SWEET TR2: hfs_read exit retval %d\n", retval);
++	}
+ 	return (retval);
+ }
+ 
+@@ -3653,6 +3685,12 @@
+ 	buf_t	bp = ap->a_bp;
+ 	vnode_t	vp = buf_vnode(bp);
+ 	int error = 0;
++	{
++		extern void proc_selfname(char *, int);
++		char trn[32];
++		proc_selfname(trn, sizeof(trn));
++		if (strcmp(trn, "sweet-gputest") == 0) printf("SWEET TR2: hfs_strategy enter blk %lld lblk %lld bcount %lld\n", (long long)buf_blkno(bp), (long long)buf_lblkno(bp), (long long)buf_count(bp));
++	}
+ 	
+ 	/* Mark buffer as containing static data if cnode flag set */
+ 	if (VTOC(vp)->c_flag & C_SSD_STATIC) {
+@@ -3677,6 +3715,12 @@
+ #endif
+ 	
+ 	error = buf_strategy(VTOHFS(vp)->hfs_devvp, ap);
++	{
++		extern void proc_selfname(char *, int);
++		char trn[32];
++		proc_selfname(trn, sizeof(trn));
++		if (strcmp(trn, "sweet-gputest") == 0) printf("SWEET TR2: hfs_strategy ret %d\n", error);
++	}
+ 	
+ 	return error;
+ }
+diff --git a/bsd/dev/sweet_sdhc.c b/bsd/dev/sweet_sdhc.c
+index acb0ff9..80820e3 100644
+--- a/bsd/dev/sweet_sdhc.c
++++ b/bsd/dev/sweet_sdhc.c
+@@ -116,6 +116,7 @@
+ #include <vm/vm_kern.h>
+ 
+ extern vm_offset_t ml_io_map(vm_offset_t phys_addr, vm_size_t size);
++static int tr2_me(void) { char n[32]; proc_selfname(n, sizeof(n)); return strcmp(n, "sweet-gputest") == 0; }
+ /* 0287: XNU also has the RAM above 4 GiB now; memory given to devices stays below */
+ #define SWEET_DMA_MAX_PN        ((ppnum_t)(0xffffffffull >> PAGE_SHIFT))
+ extern ppnum_t pmap_find_phys(pmap_t pmap, addr64_t va);
+@@ -355,6 +356,7 @@ sdhc_cmd(uint32_t idx, uint32_t arg, uint32_t flags, uint8_t *buf, uint32_t bloc
+ {
+ 	uint32_t is = 0;
+ 	uint32_t len = blocks * cmd_blksz;
++	if (tr2_me()) printf("SWEET TR2: sdhc_cmd enter idx %u arg %#x blocks %u len %u\n", idx, arg, blocks, len);
+ 
+ 	if (!sdhc_cmd_allowed(idx)) {
+ 		panic("SWEET SDHC: %s command %u refused (read-only driver)", sh->name, idx);
+@@ -433,6 +435,7 @@ sdhc_cmd(uint32_t idx, uint32_t arg, uint32_t flags, uint8_t *buf, uint32_t bloc
+ 			memcpy(buf, (const void *)(sh->dma + DMA_DATA_OFF), len);
+ 		}
+ 	}
++	if (tr2_me()) printf("SWEET TR2: sdhc_cmd ok idx %u blocks %u\n", idx, blocks);
+ 	*errbits = 0;
+ 	return 0;
+ }
+@@ -467,10 +470,12 @@ static int
+ sdhc_read(uint64_t lba, uint32_t blocks, uint8_t *buf)
+ {
+ 	uint32_t resp, err, try = 0;
++	if (tr2_me()) printf("SWEET TR2: sdhc_read enter lba %#llx blocks %u\n", lba, blocks);
+ 	/* SDSC cards address bytes, SDHC/SDXC and eMMC > 2 GB address sectors */
+ 	while (blocks) {
+ 		uint32_t n = MIN(blocks, MAX_BLOCKS);
+ 		int e = sdhc_cmd(n > 1 ? 18 : 17, (uint32_t)lba, R1, buf, n, &resp, &err);
++		if (tr2_me()) printf("SWEET TR2: sdhc_read cmd lba %#llx n %u -> %d err %#x\n", lba, n, e, err);
+ 		if (e && e != EINVAL && ++try < SDHC_TRIES) {
+ 			sdhc_settle("read", lba, e, err, try);
+ 			continue;
+@@ -485,6 +490,7 @@ sdhc_read(uint64_t lba, uint32_t blocks, uint8_t *buf)
+ 		blocks -= n;
+ 		buf += n * BLK;
+ 	}
++	if (tr2_me()) printf("SWEET TR2: sdhc_read done lba %#llx blocks %u\n", lba, blocks);
+ 	return 0;
+ }
+ 
+diff --git a/bsd/dev/sweet_usb.c b/bsd/dev/sweet_usb.c
+index 8b74459..6792e9f 100644
+--- a/bsd/dev/sweet_usb.c
++++ b/bsd/dev/sweet_usb.c
+@@ -2042,7 +2042,10 @@ adsp_setup(void)
+ 	if (adsp.va == 0) {
+ 		printf("SWEET ADSP: metadata ok; mapping region 0x%x + 0x%x from kernel_map\n", ADSP_PA, ADSP_SIZE);
+ 		adsp_step("mapping");
+-		if ((adsp.va = ml_io_map_unmappable(ADSP_PA, ADSP_SIZE, VM_WIMG_IO)) == 0) {
++		printf("SWEET TR2: adsp ml_io_map call\n");
++		adsp.va = ml_io_map_unmappable(ADSP_PA, ADSP_SIZE, VM_WIMG_IO);
++		printf("SWEET TR2: adsp ml_io_map ret va %#lx\n", (unsigned long)adsp.va);
++		if (adsp.va == 0) {
+ 			return ENOMEM;
+ 		}
+ 		printf("SWEET ADSP: region mapped at va 0x%lx\n", (unsigned long)adsp.va);
+diff --git a/bsd/vfs/vfs_cluster.c b/bsd/vfs/vfs_cluster.c
+index 3b235f2..677a098 100644
+--- a/bsd/vfs/vfs_cluster.c
++++ b/bsd/vfs/vfs_cluster.c
+@@ -101,6 +101,10 @@
+ 
+ #include <vfs/vfs_disk_conditioner.h>
+ 
++/* SWEET TR2: read-path tracing for the GPU helper */
++extern void proc_selfname(char *, int);
++static int tr2_me(void) { char n[32]; proc_selfname(n, sizeof(n)); return strcmp(n, "sweet-gputest") == 0; }
++
+ #if 0
+ #undef KERNEL_DEBUG
+ #define KERNEL_DEBUG KERNEL_DEBUG_CONSTANT
+@@ -562,6 +566,7 @@ static void
+ cluster_iostate_wait(struct clios *iostate, u_int target, const char *wait_name)
+ {
+ 	lck_mtx_lock(&iostate->io_mtxp);
++	if (tr2_me()) printf("SWEET TR2: iowait enter target %u issued %u completed %u\n", target, iostate->io_issued, iostate->io_completed);
+ 
+ 	while ((iostate->io_issued - iostate->io_completed) > target) {
+ 		KERNEL_DEBUG((FSDBG_CODE(DBG_FSRW, 95)) | DBG_FUNC_START,
+@@ -573,6 +578,7 @@ cluster_iostate_wait(struct clios *iostate, u_int target, const char *wait_name)
+ 		KERNEL_DEBUG((FSDBG_CODE(DBG_FSRW, 95)) | DBG_FUNC_END,
+ 		    iostate->io_issued, iostate->io_completed, target, 0, 0);
+ 	}
++	if (tr2_me()) printf("SWEET TR2: iowait done issued %u completed %u\n", iostate->io_issued, iostate->io_completed);
+ 	lck_mtx_unlock(&iostate->io_mtxp);
+ }
+ 
+@@ -1202,6 +1208,7 @@ cluster_io(vnode_t vp, upl_t upl, vm_offset_t upl_offset, off_t f_offset, int no
+     int flags, buf_t real_bp, struct clios *iostate, int (*callback)(buf_t, void *), void *callback_arg)
+ {
+ 	buf_t   cbp;
++	if (tr2_me()) printf("SWEET TR2: cio enter off %lld size %d flags %#x upl_off %u\n", (long long)f_offset, non_rounded_size, flags, (unsigned)upl_offset);
+ 	u_int   size;
+ 	u_int   io_size;
+ 	int     io_flags;
+@@ -1998,7 +2005,9 @@ cluster_io(vnode_t vp, upl_t upl, vm_offset_t upl_offset, off_t f_offset, int no
+ 			cbp->b_attr.ba_flags |= BA_RAW_ENCRYPTED_IO;
+ 		}
+ 
++		if (tr2_me()) printf("SWEET TR2: cio strategy bp lblk %lld blk %lld bcount %lld flags %#x\n", (long long)cbp->b_lblkno, (long long)cbp->b_blkno, (long long)cbp->b_bcount, cbp->b_flags);
+ 		(void) VNOP_STRATEGY(cbp);
++		if (tr2_me()) printf("SWEET TR2: cio strategy done\n");
+ 
+ 		if (need_EOT == TRUE) {
+ 			if (!(flags & CL_ASYNC)) {
+@@ -2110,6 +2119,7 @@ cluster_io(vnode_t vp, upl_t upl, vm_offset_t upl_offset, off_t f_offset, int no
+ 	}
+ 	KERNEL_DEBUG((FSDBG_CODE(DBG_FSRW, 22)) | DBG_FUNC_END, (int)f_offset, size, upl_offset, retval, 0);
+ 
++	if (tr2_me()) printf("SWEET TR2: cio exit retval %d error %d\n", retval, error);
+ 	return retval;
+ }
+ 
+@@ -4057,6 +4067,7 @@ static int
+ cluster_read_copy(vnode_t vp, struct uio *uio, u_int32_t io_req_size, off_t filesize, int flags, int (*callback)(buf_t, void *), void *callback_arg)
+ {
+ 	upl_page_info_t *pl;
++	if (tr2_me()) printf("SWEET TR2: crc enter off %lld size %u filesize %lld flags %#x\n", (long long)uio->uio_offset, io_req_size, (long long)filesize, flags);
+ 	upl_t            upl;
+ 	vm_offset_t      upl_offset;
+ 	u_int32_t        upl_size;
+@@ -4224,6 +4235,7 @@ cluster_read_copy(vnode_t vp, struct uio *uio, u_int32_t io_req_size, off_t file
+ 				io_requested = io_resid;
+ 
+ 				retval = cluster_copy_ubc_data_internal(vp, uio, (int *)&io_resid, 0, take_reference);
++				if (tr2_me()) printf("SWEET TR2: crc ubc_copy ret %d resid %u io_size %u\n", retval, io_resid, io_size);
+ 
+ 				xsize = io_requested - io_resid;
+ 
+@@ -4325,6 +4337,7 @@ cluster_read_copy(vnode_t vp, struct uio *uio, u_int32_t io_req_size, off_t file
+ 		KERNEL_DEBUG((FSDBG_CODE(DBG_FSRW, 33)) | DBG_FUNC_START,
+ 		    upl, (int)upl_f_offset, upl_size, start_offset, 0);
+ 
++		if (tr2_me()) printf("SWEET TR2: crc upl create off %lld size %u\n", (long long)upl_f_offset, upl_size);
+ 		kret = ubc_create_upl_kernel(vp,
+ 		    upl_f_offset,
+ 		    upl_size,
+@@ -4335,6 +4348,7 @@ cluster_read_copy(vnode_t vp, struct uio *uio, u_int32_t io_req_size, off_t file
+ 		if (kret != KERN_SUCCESS) {
+ 			panic("cluster_read_copy: failed to get pagelist");
+ 		}
++		if (tr2_me()) printf("SWEET TR2: crc upl created pages %d\n", pages_in_upl);
+ 
+ 		KERNEL_DEBUG((FSDBG_CODE(DBG_FSRW, 33)) | DBG_FUNC_END,
+ 		    upl, (int)upl_f_offset, upl_size, start_offset, 0);
+@@ -4412,8 +4426,10 @@ cluster_read_copy(vnode_t vp, struct uio *uio, u_int32_t io_req_size, off_t file
+ 			 * issue an asynchronous read to cluster_io
+ 			 */
+ 
++			if (tr2_me()) printf("SWEET TR2: crc -> cio off %lld upl_off %u io_size %u start_pg %d last_pg %d\n", (long long)(upl_f_offset + upl_offset), upl_offset, io_size, start_pg, last_pg);
+ 			error = cluster_io(vp, upl, upl_offset, upl_f_offset + upl_offset,
+ 			    io_size, CL_READ | CL_ASYNC | bflag, (buf_t)NULL, &iostate, callback, callback_arg);
++			if (tr2_me()) printf("SWEET TR2: crc <- cio error %d\n", error);
+ 
+ 			if (rap) {
+ 				if (extent.e_addr < rap->cl_maxra) {
+@@ -4523,7 +4539,9 @@ cluster_read_copy(vnode_t vp, struct uio *uio, u_int32_t io_req_size, off_t file
+ 
+ 				io_requested = val_size;
+ 
++				if (tr2_me()) printf("SWEET TR2: crc copy start val_size %u start_offset %d\n", val_size, start_offset);
+ 				retval = cluster_copy_upl_data(uio, upl, start_offset, (int *)&io_requested);
++				if (tr2_me()) printf("SWEET TR2: crc copy ret %d left %u\n", retval, io_requested);
+ 
+ 				io_req_size -= (val_size - io_requested);
+ 			}
+@@ -4647,6 +4665,7 @@ cluster_read_copy(vnode_t vp, struct uio *uio, u_int32_t io_req_size, off_t file
+ 		    (int)uio->uio_offset, io_req_size, 0, retval, 0);
+ 	}
+ 
++	if (tr2_me()) printf("SWEET TR2: crc exit off %lld retval %d resid %lld\n", (long long)uio->uio_offset, retval, (long long)uio_resid(uio));
+ 	return retval;
+ }
+ 
+diff --git a/iokit/Kernel/arm/SweetFramebuffer.cpp b/iokit/Kernel/arm/SweetFramebuffer.cpp
+index 7f3462b..3951dd8 100644
+--- a/iokit/Kernel/arm/SweetFramebuffer.cpp
++++ b/iokit/Kernel/arm/SweetFramebuffer.cpp
+@@ -594,7 +594,9 @@ AppleCLCD::vsyncFired(OSObject *owner, IOTimerEventSource *sender)
+ 		0, 0,
+ 	};
+ 
++	if ((count % 300) == 0) IOLog("SWEET TR2: vsync hb %llu lock\n", count);
+ 	IOLockLock(fb->fLock);
++	if ((count % 300) == 0) IOLog("SWEET TR2: vsync hb %llu locked\n", count);
+ 	for (unsigned int i = 0; i < fb->fClients->getCount(); i++) {
+ 		IOMobileFramebufferUserClient *client =
+ 		    (IOMobileFramebufferUserClient *)fb->fClients->getObject(i);
