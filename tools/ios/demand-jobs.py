@@ -2,9 +2,9 @@
 """demand-jobs.py IN OUT: jobs of launchd.plist that this phone has no use for at the start.
 
 They stay in the list: launchd starts one when somebody asks for its service. Only "run at load" and "keep alive" go.
-Jobs without a service nobody could ask for them, so those are left out of the list altogether.
+Nobody could ask for a job without a service, so those are left out altogether.
 """
-import plistlib, sys
+import os, plistlib, sys
 
 JOBS = """
     com.apple.iomfb_bics_daemon com.apple.iomfb_fdr_loader com.apple.factory.NFQRCoded com.apple.wifiFirmwareLoader
@@ -31,5 +31,15 @@ for path in list(jobs):
     else:
         del jobs[path]
         print('left out: ', job['Label'])
+# the kernel writes the file in place, so it keeps its size: the entry SweetPad fills it up
+size = os.path.getsize(sys.argv[1])
+plist['SweetPad'] = ''
+for _ in range(4):
+    out = plistlib.dumps(plist, fmt=plistlib.FMT_BINARY)
+    if len(out) == size:
+        break
+    plist['SweetPad'] = 'x' * max(0, len(plist['SweetPad']) + size - len(out))
+if len(out) != size:
+    sys.exit('%d bytes instead of %d' % (len(out), size))
 with open(sys.argv[2], 'wb') as f:
-    plistlib.dump(plist, f, fmt=plistlib.FMT_BINARY)
+    f.write(out)
