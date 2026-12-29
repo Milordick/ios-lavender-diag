@@ -1,0 +1,29 @@
+From: x <x@x>
+Subject: [PATCH] lavender-0403: Apple's internal self-checks (assert, POST tests, process reference tracking) out of the kernel
+
+diff --git a/bsd/conf/files b/bsd/conf/files
+index 0d4c102..88dfcf9 100644
+--- a/bsd/conf/files
++++ b/bsd/conf/files
+@@ -492,7 +492,7 @@ bsd/kern/subr_log_stream.c		standard
+ bsd/kern/subr_prf.c			standard
+ bsd/kern/subr_sbuf.c			standard
+ bsd/kern/subr_xxx.c			standard
+-bsd/kern/counter_test.c			optional development
++bsd/kern/counter_test.c			optional config_xnupost
+ bsd/kern/counter_test.c			optional debug
+ bsd/kern/sys_eventlink.c		standard
+ bsd/kern/sys_generic.c			standard
+diff --git a/config/MASTER.arm64.sweet b/config/MASTER.arm64.sweet
+index e305f0d..bbebcb3 100644
+--- a/config/MASTER.arm64.sweet
++++ b/config/MASTER.arm64.sweet
+@@ -25,7 +25,7 @@
+ #
+ #  KERNEL_BASE =    [ arm64 config_pmap_ppl medium msgb_large config_requires_u32_munging config_delay_idle_sleep config_proc_udata_storage config_uexc config_darkboot nos_arm_asm nos_arm_pmap ]
+ #  KERNEL_RELEASE = [ KERNEL_BASE ]
+-#  KERNEL_DEV =     [ KERNEL_BASE development mach_assert config_xnupost proc_ref_debug config_proc_resource_limits ]
++#  KERNEL_DEV =     [ KERNEL_BASE development config_proc_resource_limits ]
+ #  KERNEL_DEBUG =   [ KERNEL_BASE debug mach_assert config_xnupost config_waitq_stats config_workloop_debug config_proc_resource_limits ]
+ #  BSD_BASE =       [ mach_bsd sysv_sem sysv_msg sysv_shm config_netboot config_imageboot psynch config_proc_uuid_policy config_coredump pgo config_personas ]
+ #  BSD_RELEASE =    [ BSD_BASE ]

@@ -1,0 +1,540 @@
+From: x <x@x>
+Subject: [PATCH] lavender-0404: heap text at crashes, failing-syscall log, test switches for buttons, Wi-Fi and USB out
+
+diff --git a/bsd/dev/arm/systemcalls.c b/bsd/dev/arm/systemcalls.c
+index 52e5cb7..5f695ed 100644
+--- a/bsd/dev/arm/systemcalls.c
++++ b/bsd/dev/arm/systemcalls.c
+@@ -86,73 +86,6 @@ extern int mach_trap_count;
+  *
+  * Outputs:	none
+  */
+-#if defined(ARM64_BOARD_CONFIG_SWEET)
+-/*
+- * lavender 0235: boot-arg sweetsyserr=NAME logs the failing system calls of
+- * the process NAME (a long name also matches its 31-32 character cut form),
+- * at most sweetsyserrlines (default 600) lines: number, errno, first
+- * arguments, and the path (last 150 characters) for common path calls. Used to
+- * see why com.apple.MobileInstallationHelperService fails to stage apps.
+- */
+-#include <pexpert/pexpert.h>
+-static char sweet_syserr_name[48];
+-static int sweet_syserr_state;          /* 0 unparsed, 1 off, 2 on */
+-static uint32_t sweet_syserr_most = 600, sweet_syserr_lines;
+-
+-static void
+-sweet_syscall_error(struct proc *p, int code, uint64_t *args, int error)
+-{
+-	if (sweet_syserr_state == 0) {
+-		if (PE_parse_boot_argn("sweetsyserr", sweet_syserr_name, sizeof(sweet_syserr_name)) &&
+-		    sweet_syserr_name[0]) {
+-			(void)PE_parse_boot_argn("sweetsyserrlines", &sweet_syserr_most, sizeof(sweet_syserr_most));
+-			sweet_syserr_state = 2;
+-		} else {
+-			sweet_syserr_state = 1;
+-		}
+-	}
+-	if (sweet_syserr_state != 2 || sweet_syserr_lines >= sweet_syserr_most ||
+-	    error == EJUSTRETURN || error == ERESTART) {
+-		return;
+-	}
+-	char name[33];
+-	strlcpy(name, proc_best_name(p), sizeof(name));   /* 0236 */
+-	size_t n = strlen(name);
+-	if (n == 0 || strncmp(sweet_syserr_name, name, n) != 0 ||
+-	    (sweet_syserr_name[n] != '\0' && n < 31)) {
+-		return;
+-	}
+-	int patharg = -1;
+-	switch (code) {
+-	case 5: case 9: case 10: case 33: case 128: case 136: case 137: case 220: case 221:
+-	case 338: case 340: case 345: case 398:
+-		patharg = 0;
+-		break;
+-	case 462: case 463: case 466: case 469: case 470: case 472: case 476: case 488:
+-		patharg = 1;
+-		break;
+-	default:
+-		break;
+-	}
+-	char path[152];
+-	path[0] = '\0';
+-	if (patharg >= 0) {
+-		size_t len = 0;
+-		char *full = kalloc_data(MAXPATHLEN, Z_WAITOK | Z_ZERO);
+-		if (copyinstr((user_addr_t)args[patharg], full, MAXPATHLEN, &len) == 0) {
+-			size_t fl = strlen(full);
+-			strlcpy(path, full + (fl > sizeof(path) - 1 ? fl - (sizeof(path) - 1) : 0), sizeof(path));
+-		}
+-		kfree_data(full, MAXPATHLEN);
+-	}
+-	sweet_syserr_lines++;
+-	printf("SYSERR %s: syscall %d -> %d (%#llx %#llx %#llx)\n", name, code, error,
+-	    args[0], args[1], args[2]);
+-	if (path[0]) {
+-		printf("SYSERR   ...%s\n", path);
+-	}
+-}
+-#endif
+ 
+ void
+ unix_syscall(
+@@ -248,11 +181,6 @@ unix_syscall(
+ 	AUDIT_SYSCALL_ENTER(code, proc, uthread);
+ 	error = (*(callp->sy_call))(proc, &uthread->uu_arg[0], &(uthread->uu_rval[0]));
+ 	AUDIT_SYSCALL_EXIT(code, proc, uthread, error);
+-#if defined(ARM64_BOARD_CONFIG_SWEET)
+-	if (__improbable(error != 0)) {
+-		sweet_syscall_error(proc, code, uthread->uu_arg, error);
+-	}
+-#endif
+ 
+ #if CONFIG_MACF
+ skip_syscall:
+@@ -333,11 +261,6 @@ unix_syscall_return(int error)
+ #endif /* DEBUG || DEVELOPMENT */
+ 
+ 	AUDIT_SYSCALL_EXIT(code, proc, uthread, error);
+-#if defined(ARM64_BOARD_CONFIG_SWEET)
+-	if (__improbable(error != 0)) {
+-		sweet_syscall_error(proc, code, uthread->uu_arg, error);
+-	}
+-#endif
+ 
+ 	/*
+ 	 * Get index into sysent table
+diff --git a/bsd/dev/sweet_usb.c b/bsd/dev/sweet_usb.c
+index 81bf674..99e9d11 100644
+--- a/bsd/dev/sweet_usb.c
++++ b/bsd/dev/sweet_usb.c
+@@ -64,7 +64,6 @@ static void sweet_usb_gadget_start(vm_offset_t dwc);
+ static void sweet_services_start(void);
+ static void usb_state_log(vm_offset_t gcc);
+ static bool usb_cold_begin(bool clocks_on);
+-static void usb_mark(const char *what);
+ /* 0287: XNU also has the RAM above 4 GiB now; memory given to devices stays below */
+ #define SWEET_DMA_MAX_PN        ((ppnum_t)(0xffffffffull >> PAGE_SHIFT))
+ extern ppnum_t pmap_find_phys(pmap_t pmap, addr64_t va);
+@@ -127,7 +126,6 @@ sweet_usb_probe(void)
+ 		    (cbcr[i] & CBCR_CLK_OFF) ? "off" : "on");
+ 	}
+ 	if (usb_lavender) {
+-		usb_mark("registers of the clocks and the PHY");
+ 		usb_state_log(gcc);                     /* 0371 */
+ 	}
+ 	/* DWC3 registers need the GDSC, the master clock and the config-NoC path. */
+@@ -144,14 +142,11 @@ sweet_usb_probe(void)
+ 		printf("SWEET USB: DWC3 map failed\n");
+ 		return;
+ 	}
+-	usb_mark("controller, global registers");
+ 	printf("SWEET USB: DWC3 GSNPSID 0x%08x GCTL 0x%08x GSTS 0x%08x GUSB2PHYCFG 0x%08x\n",
+ 	    usb_rd(dwc, 0xc120), usb_rd(dwc, 0xc110), usb_rd(dwc, 0xc118), usb_rd(dwc, 0xc200));
+-	usb_mark("controller, device registers");
+ 	printf("SWEET USB: DWC3 DCFG 0x%08x DCTL 0x%08x DEVTEN 0x%08x DSTS 0x%08x DALEPENA 0x%08x\n",
+ 	    usb_rd(dwc, 0xc700), usb_rd(dwc, 0xc704), usb_rd(dwc, 0xc708), usb_rd(dwc, 0xc70c),
+ 	    usb_rd(dwc, 0xc720));
+-	usb_mark("controller, event registers");
+ 	printf("SWEET USB: DWC3 GEVNTADR 0x%08x%08x GEVNTSIZ 0x%08x GEVNTCOUNT 0x%08x GHWPARAMS0 0x%08x\n",
+ 	    usb_rd(dwc, 0xc404), usb_rd(dwc, 0xc400), usb_rd(dwc, 0xc408), usb_rd(dwc, 0xc40c),
+ 	    usb_rd(dwc, 0xc140));
+@@ -204,11 +199,11 @@ sweet_usb_probe_lavender(void)
+  * 0372: USB without fastboot's help. The steps are in the device tree, /usb-start: "rpm-requests" (as /bluetooth's: type,
+  * id, pairs, key, value ...) for the supplies, then "on", triples of what, physical address, value:
+  * 1 write, 2 set bits, 3 clear bits, 4 wait until the bits are set, 5 until they are clear, 6 microseconds.
+- * "off" is for a test after fastboot (boot-arg sweetusbcold=1): everything off first. A wait in vain ends it: the next
++ * A wait in vain ends it: the next
+  * step might touch registers without a clock, which stops the phone.
+  */
+ extern int lavender_rpm_req(const char *what, uint32_t type, uint32_t id, const uint32_t *kv, uint32_t nkv);
+-static uint32_t usb_on[3 * 96], usb_off[3 * 32], usb_rpm[40], usb_on_n, usb_off_n, usb_rpm_n;
++static uint32_t usb_on[3 * 96], usb_rpm[40], usb_on_n, usb_rpm_n;
+ 
+ static uint32_t
+ usb_words(DTEntry e, const char *name, uint32_t *to, uint32_t max)
+@@ -222,19 +217,6 @@ usb_words(DTEntry e, const char *name, uint32_t *to, uint32_t max)
+ 	return n / 4;
+ }
+ 
+-static bool usb_cold_slow;
+-
+-/* 0374: in the test only: what comes next is on the card (written every 2 s) before it is done */
+-static void
+-usb_mark(const char *what)
+-{
+-	if (usb_cold_slow) {
+-		printf("SWEET USB: next: %s\n", what);
+-		assert_wait_timeout((event_t)&usb_cold_slow, THREAD_UNINT, 2500, NSEC_PER_MSEC);
+-		thread_block(THREAD_CONTINUE_NULL);
+-	}
+-}
+-
+ static bool
+ usb_steps(const char *what, const uint32_t *s, uint32_t n)
+ {
+@@ -260,11 +242,6 @@ usb_steps(const char *what, const uint32_t *s, uint32_t n)
+ 			pages[k].va = m;
+ 		}
+ 		volatile uint32_t *r = (volatile uint32_t *)(pages[k].va + (pa & 0xffcu));
+-		if (usb_cold_slow) {                    /* 0373: the test: the line is on the card before the step is taken */
+-			printf("SWEET USB: step %u: %u %08x %08x\n", i / 3, op, pa, v);
+-			assert_wait_timeout((event_t)&usb_cold_slow, THREAD_UNINT, s == usb_on && i / 3 >= 60 ? 2500 : 100, NSEC_PER_MSEC);
+-			thread_block(THREAD_CONTINUE_NULL);
+-		}
+ 		if (op == 1) {
+ 			*r = v;
+ 		} else if (op == 2) {
+@@ -287,14 +264,10 @@ usb_steps(const char *what, const uint32_t *s, uint32_t n)
+ }
+ 
+ static void
+-usb_cold_thread(void *arg, wait_result_t wr __unused)
++usb_cold_thread(void *arg __unused, wait_result_t wr __unused)
+ {
+-	usb_cold_slow = arg != NULL;
+-	assert_wait_timeout((event_t)usb_cold_thread, THREAD_UNINT, usb_cold_slow ? 30000 : 1500, NSEC_PER_MSEC);       /* the modem's driver opens the link to the RPM */
++	(void)assert_wait_timeout((event_t)usb_cold_thread, THREAD_UNINT, 1500, NSEC_PER_MSEC);  /* the modem's driver opens the link to the RPM */
+ 	thread_block(THREAD_CONTINUE_NULL);
+-	if (arg != NULL && !usb_steps("switched off for a test", usb_off, usb_off_n)) {
+-		return;
+-	}
+ 	for (uint32_t i = 0; i + 3 <= usb_rpm_n;) {
+ 		uint32_t n = usb_rpm[i + 2];
+ 		if (n == 0 || i + 3 + 2 * n > usb_rpm_n) {
+@@ -316,19 +289,15 @@ static bool
+ usb_cold_begin(bool clocks_on)
+ {
+ 	static bool begun;
+-	int force = 0;
+ 	DTEntry e = NULL;
+ 	thread_t th;
+-	PE_parse_boot_argn("sweetusbcold", &force, sizeof(force));
+-	if (begun || (clocks_on && force != 1) || SecureDTLookupEntry(NULL, "/usb-start", &e) != kSuccess) {
++	if (begun || clocks_on || SecureDTLookupEntry(NULL, "/usb-start", &e) != kSuccess) {
+ 		return false;
+ 	}
+ 	begun = true;
+ 	usb_on_n = usb_words(e, "on", usb_on, sizeof(usb_on) / 4);
+-	usb_off_n = usb_words(e, "off", usb_off, sizeof(usb_off) / 4);
+ 	usb_rpm_n = usb_words(e, "rpm-requests", usb_rpm, sizeof(usb_rpm) / 4);
+-	if (usb_on_n == 0 || (clocks_on && usb_off_n == 0) ||
+-	    kernel_thread_start(usb_cold_thread, clocks_on ? (void *)&usb_off_n : NULL, &th) != KERN_SUCCESS) {
++	if (usb_on_n == 0 || kernel_thread_start(usb_cold_thread, NULL, &th) != KERN_SUCCESS) {
+ 		return false;
+ 	}
+ 	thread_deallocate(th);
+@@ -6853,7 +6822,6 @@ static bool
+ ud_hw_start(void)
+ {
+ 	/* Device controller soft reset (PHY and global setup stay as ABL left them). */
+-	usb_mark("soft reset");
+ 	dwc_wr(DCTL, DCTL_CSFTRST);
+ 	int i;
+ 	for (i = 0; i < 500 && (dwc_rd(DCTL) & DCTL_CSFTRST); i++) {
+@@ -6869,7 +6837,6 @@ ud_hw_start(void)
+ 		uint32_t f = dwc_rd(0xc300 + 4 * (uint32_t)i);
+ 		printf("SWEET USB: send buffer %d: %u words at %u\n", i, f & 0xffff, f >> 16);
+ 	}
+-	usb_mark("event buffer");
+ 	dwc_wr(GEVNTADRLO, (uint32_t)(ud.dma_pa + UD_EVT));
+ 	dwc_wr(GEVNTADRHI, (uint32_t)((ud.dma_pa + UD_EVT) >> 32));
+ 	dwc_wr(GEVNTSIZ, (1u << 31) | UD_EVT_SIZE);     /* masked until ud_wait() */
+@@ -6883,7 +6850,6 @@ ud_hw_start(void)
+ 	dwc_wr(DEVTEN, 0x7);
+ 
+ 	/* Endpoint 0 OUT/IN: start config, control type, max packet 512 until connect done. */
+-	usb_mark("endpoint 0 commands");
+ 	if (ud_epcmd(0, DEPCMD_DEPSTARTCFG, 0, 0, 0) ||
+ 	    ud_epcmd(0, DEPCMD_SETEPCONFIG, (0u << 1) | (512u << 3), (1u << 8) | (1u << 10) | (0u << 25), 0) ||
+ 	    ud_epcmd(0, DEPCMD_SETTRANSFRESOURCE, 1, 0, 0) ||
+@@ -6893,9 +6859,7 @@ ud_hw_start(void)
+ 		return false;
+ 	}
+ 	dwc_wr(DALEPENA, 0x3);
+-	usb_mark("first transfer: the controller reads memory");
+ 	ud_start_setup();
+-	usb_mark("cable override");
+ 
+ 	vm_offset_t qs = ml_io_map(QSCRATCH_PA, 0x100);
+ 	if (qs != 0) {
+@@ -6909,7 +6873,6 @@ ud_hw_start(void)
+ 		    usb_rd(qs, QSCRATCH_HS_PHY_CTRL), usb_rd(qs, QSCRATCH_SS_PHY_CTRL));
+ 	}
+ 
+-	usb_mark("run");
+ 	dwc_wr(DCTL, dwc_rd(DCTL) | DCTL_RUN_STOP);
+ 	for (i = 0; i < 500 && (dwc_rd(DSTS) & DSTS_DEVCTRLHLT); i++) {
+ 		delay(1000);
+@@ -7190,7 +7153,6 @@ sweet_usb_gadget_start(vm_offset_t dwc)
+ 		return;
+ 	}
+ 	ud.dma_pa = ptoa_64(pn);
+-	usb_mark("network interface");
+ 	ud_if_create();
+ 
+ 	if (!ud_hw_start()) {
+diff --git a/iokit/Kernel/arm/TopazModem.cpp b/iokit/Kernel/arm/TopazModem.cpp
+index 571e52e..6958054 100644
+--- a/iokit/Kernel/arm/TopazModem.cpp
++++ b/iokit/Kernel/arm/TopazModem.cpp
+@@ -519,7 +519,7 @@ static void ipa_arrive(uint32_t node, uint32_t port);
+ static bool wifi_enabled(void);
+ static bool ce_start(void);
+ static void radio_poll(unsigned ms);
+-static void w_join_test_start(void);
++static void w_join_known_start(void);
+ extern "C" void sweet_wlan_attach(void);
+ static const uint8_t *w_find_ie(const uint8_t *ies, uint32_t len, uint8_t id);
+ static void w_rx_native(const uint8_t *f, uint32_t len);
+@@ -6221,7 +6221,7 @@ radio_poll(unsigned ms)
+ 		api_ready = true;
+ 		LOG("t=%u ms: wlan: radio ready for the rest of the kernel", g_ms);
+ 		sweet_wlan_attach();                    /* en0 (bsd/dev/sweet_wlan.c, patch 0200) */
+-		w_join_test_start();
++		w_join_known_start();
+ 		if (topaz_wlan_ready_hook != NULL) {
+ 			topaz_wlan_ready_hook();
+ 		}
+@@ -6257,7 +6257,7 @@ radio_poll(unsigned ms)
+ extern "C" int sweet_wlan_config(char *ssid, int ssidlen, char *pass, int passlen);
+ 
+ static void
+-w_join_test(void *arg __unused, wait_result_t wr __unused)
++w_join_known(void *arg __unused, wait_result_t wr __unused)
+ {
+ 	char ssid[33] = "", pass[64] = "";
+ 	if (sweet_wlan_config(ssid, sizeof(ssid), pass, sizeof(pass)) != 0 || ssid[0] == 0) {
+@@ -6269,39 +6269,16 @@ w_join_test(void *arg __unused, wait_result_t wr __unused)
+ 	while (scans < 1) {
+ 		IOSleep(200);
+ 	}
+-	LOG("t=%u ms: join test: start (passphrase %u chars)", g_ms, (unsigned)strlen(pass));
++	LOG("t=%u ms: join: start (passphrase %u chars)", g_ms, (unsigned)strlen(pass));
+ 	int r = topaz_wlan_join((const uint8_t *)ssid, (unsigned)strlen(ssid), NULL, (const uint8_t *)pass,
+ 	    (unsigned)strlen(pass));
+ 	bzero(pass, sizeof(pass));
+-	LOG("t=%u ms: join test: result %d%s", g_ms, r, r == 0 ? " (JOINED)" : "");
+-	/*
+-	 * 0217: wlan_switchtest=N: N times, 20 s after a join, a real (not soft) leave
+-	 * and the same network again, to see whether the radio survives a teardown
+-	 * without anybody tapping anything. Watch for "WLFW back on port".
+-	 */
+-	uint32_t tests = 0;
+-	(void)PE_parse_boot_argn("wlan_switchtest", &tests, sizeof(tests));
+-	for (uint32_t t = 1; r == 0 && t <= tests && t <= 5; t++) {
+-		IOSleep(20000);
+-		LOG("t=%u ms: switch test %u: hard leave", g_ms, t);
+-		s_hard_leave_asked = true;
+-		for (int i = 0; i < 60 && (s_state != S_IDLE || s_td_step != TD_NONE || s_hard_leave_asked); i++) {
+-			IOSleep(100);
+-		}
+-		LOG("t=%u ms: switch test %u: left (state %u, teardown step %u), joining again", g_ms, t, s_state, s_td_step);
+-		if (sweet_wlan_config(ssid, sizeof(ssid), pass, sizeof(pass)) != 0) {
+-			break;
+-		}
+-		r = topaz_wlan_join((const uint8_t *)ssid, (unsigned)strlen(ssid), NULL, (const uint8_t *)pass,
+-		    (unsigned)strlen(pass));
+-		bzero(pass, sizeof(pass));
+-		LOG("t=%u ms: switch test %u: result %d%s", g_ms, t, r, r == 0 ? " (JOINED again)" : "");
+-	}
++	LOG("t=%u ms: join: result %d%s", g_ms, r, r == 0 ? " (JOINED)" : "");
+ 	thread_terminate(current_thread());
+ }
+ 
+ static void
+-w_join_test_start(void)
++w_join_known_start(void)
+ {
+ 	thread_t th;
+ 	uint32_t join = 1;
+@@ -6309,7 +6286,7 @@ w_join_test_start(void)
+ 	if (!join) {
+ 		return;
+ 	}
+-	if (kernel_thread_start(w_join_test, NULL, &th) == KERN_SUCCESS) {
++	if (kernel_thread_start(w_join_known, NULL, &th) == KERN_SUCCESS) {
+ 		thread_deallocate(th);
+ 	}
+ }
+diff --git a/iokit/Kernel/arm/hid/SweetHID.cpp b/iokit/Kernel/arm/hid/SweetHID.cpp
+index 7bb8309..9b3f4ee 100644
+--- a/iokit/Kernel/arm/hid/SweetHID.cpp
++++ b/iokit/Kernel/arm/hid/SweetHID.cpp
+@@ -13,8 +13,7 @@
+  *   SweetHIDTouch    the built-in touch screen (digitizer collections)
+  *
+  * Hardware drivers feed them through the C entry points sweet_hid_key()
+- * and sweet_hid_touch(). Boot-arg sweethidtest=N (seconds) presses Home
+- * every N seconds, to test the event path without input hardware.
++ * and sweet_hid_touch().
+  */
+ #include <IOKit/IOLib.h>
+ #include <IOKit/IOService.h>
+@@ -336,10 +335,6 @@ protected:
+ 	virtual UInt32 getPrimaryUsage() APPLE_KEXT_OVERRIDE { return kHIDUsage_Csmr_ConsumerControl; }
+ 	virtual UInt32 getProductID() APPLE_KEXT_OVERRIDE { return 1; }
+ private:
+-	static void testFired(OSObject *owner, IOTimerEventSource *sender);
+-	IOTimerEventSource *fTest;
+-	UInt32 fTestSecs;
+-	UInt32 fTestCount;
+ };
+ OSDefineMetaClassAndStructors(SweetHIDButtons, IOHIDEventService);
+ 
+@@ -389,15 +384,9 @@ SweetHIDButtons::start(IOService *provider)
+ 	if (!IOHIDEventService::start(provider)) {
+ 		return false;
+ 	}
+-	if (PE_parse_boot_argn("sweethidtest", &fTestSecs, sizeof(fTestSecs)) && fTestSecs) {
+-		fTest = IOTimerEventSource::timerEventSource(this, &SweetHIDButtons::testFired);
+-		if (fTest && _hidWorkLoop->addEventSource(fTest) == kIOReturnSuccess) {
+-			fTest->setTimeoutMS(fTestSecs * 1000);
+-		}
+-	}
+ 	gSweetButtons = this;
+ 	registerService();
+-	IOLog("SWEET HID: buttons registered (test every %u s)\n", fTestSecs);
++	IOLog("SWEET HID: buttons registered\n");
+ 	return true;
+ }
+ 
+@@ -414,22 +403,6 @@ SweetHIDButtons::key(UInt32 usage, bool down, UInt32 page)
+ 	}
+ }
+ 
+-void
+-SweetHIDButtons::testFired(OSObject *owner, IOTimerEventSource *sender)
+-{
+-	SweetHIDButtons *self = (SweetHIDButtons *)owner;
+-
+-	/*
+-	 * Home (Menu) press, then the release 100 ms later; Setup's "Hello"
+-	 * screen waits for it. Even counts press, odd counts release.
+-	 */
+-	bool press = (self->fTestCount & 1) == 0;
+-	self->key(kHIDUsage_Csmr_Menu, press);
+-	if (++self->fTestCount < 60) {
+-		sender->setTimeoutMS(press ? 100 : self->fTestSecs * 1000);
+-	}
+-}
+-
+ bool
+ SweetHIDTouch::start(IOService *provider)
+ {
+diff --git a/osfmk/kern/exception.c b/osfmk/kern/exception.c
+index ff4a062..e1a5b8b 100644
+--- a/osfmk/kern/exception.c
++++ b/osfmk/kern/exception.c
+@@ -833,7 +833,6 @@ exception_triage(
+  * (crashing) thread.
+  */
+ void sweet_crash_log(const char *name, int pid, int sig, uint64_t code, uint64_t subcode);
+-static void sweet_crash_strings(const char *name);
+ 
+ void
+ sweet_crash_log(const char *name, int pid, int sig, uint64_t code, uint64_t subcode)
+@@ -892,104 +891,8 @@ sweet_crash_log(const char *name, int pid, int sig, uint64_t code, uint64_t subc
+ 		}
+ 		vm_map_unlock_read(map);
+ 	}
+-	if (sig == 6 || sig == 5) {
+-		sweet_crash_strings(name);
+-	}
+ }
+ 
+-/*
+- * SWEET: for a process named in boot-arg sweetscan (comma separated,
+- * default "backboardd,SpringBoard"; "-" = off) that dies with SIGABRT or
+- * SIGTRAP (BSAssert / NSAssert style failures) print the printable text runs
+- * (>= 24 characters, at least 2 spaces) found in its malloc heap as
+- * "STR text", at most 700 lines. An uncaught NSException's reason string
+- * is among them: the abort message only carries the exception's type.
+- */
+-static void
+-sweet_crash_strings(const char *name)
+-{
+-	static char names[128];
+-	char *buf;
+-	vm_map_t map = current_map();
+-	vm_map_offset_t addr = 0;
+-	uint64_t scanned = 0;
+-	int lines = 0;
+-	char last[96] = "";
+-
+-	if (!PE_parse_boot_argn("sweetscan", names, sizeof(names))) {
+-		strlcpy(names, "backboardd,SpringBoard", sizeof(names));
+-	}
+-	size_t n = strlen(name), found = 0;
+-	for (const char *t = names; *t;) {
+-		const char *end = strchr(t, ',');
+-		size_t tl = end ? (size_t)(end - t) : strlen(t);
+-		if (tl == n && n > 0 && strncmp(t, name, n) == 0) {
+-			found = 1;
+-			break;
+-		}
+-		if (!end) {
+-			break;
+-		}
+-		t = end + 1;
+-	}
+-	if (!found) {
+-		return;
+-	}
+-	buf = kalloc_data(65536, Z_WAITOK);
+-	if (buf == NULL) {
+-		return;
+-	}
+-	printf("STR scan of %s heap\n", name);
+-	while (lines < 700 && scanned < (96ull << 20)) {
+-		vm_map_size_t size = 0;
+-		natural_t depth = 0;
+-		vm_region_submap_info_data_64_t info;
+-		mach_msg_type_number_t count = VM_REGION_SUBMAP_INFO_V2_COUNT_64;
+-
+-		if (vm_map_region_recurse_64(map, &addr, &size, &depth,
+-		    (vm_region_submap_info_64_t)&info, &count) != KERN_SUCCESS) {
+-			break;
+-		}
+-		vm_map_offset_t base = addr;
+-		addr += size;
+-		if (info.is_submap || (info.protection & (VM_PROT_READ | VM_PROT_WRITE)) !=
+-		    (VM_PROT_READ | VM_PROT_WRITE) || info.user_tag < 1 || info.user_tag > 11) {
+-			continue;
+-		}
+-		for (vm_map_offset_t off = 0; off < size && lines < 700; off += 65536) {
+-			size_t len = (size - off) < 65536 ? (size_t)(size - off) : 65536;
+-			if (copyin((user_addr_t)(base + off), buf, len) != 0) {
+-				continue;
+-			}
+-			scanned += len;
+-			size_t start = 0;
+-			int spaces = 0;
+-			for (size_t i = 0; i <= len; i++) {
+-				bool ok = i < len && ((unsigned char)buf[i] >= 0x20 && (unsigned char)buf[i] < 0x7f);
+-				if (ok) {
+-					spaces += buf[i] == ' ';
+-					continue;
+-				}
+-				size_t run = i - start;
+-				if (run >= 24 && spaces >= 2) {
+-					char text[160];
+-					size_t m = run < sizeof(text) - 1 ? run : sizeof(text) - 1;
+-					memcpy(text, buf + start, m);
+-					text[m] = 0;
+-					if (strncmp(text, last, sizeof(last) - 1) != 0) {
+-						printf("STR %s\n", text);
+-						lines++;
+-						strlcpy(last, text, sizeof(last));
+-					}
+-				}
+-				start = i + 1;
+-				spaces = 0;
+-			}
+-		}
+-	}
+-	printf("STR done: %llu KiB scanned, %d strings\n", scanned >> 10, lines);
+-	kfree_data(buf, 65536);
+-}
+ #endif /* ARM64_BOARD_CONFIG_SWEET */
+ 
+ kern_return_t
