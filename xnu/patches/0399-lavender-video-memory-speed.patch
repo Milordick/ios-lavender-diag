@@ -1,0 +1,101 @@
+From: x <x@x>
+Subject: [PATCH] lavender-0399: fast memory while the video unit works
+
+diff --git a/bsd/dev/sweet_gpu.c b/bsd/dev/sweet_gpu.c
+--- a/bsd/dev/sweet_gpu.c
++++ b/bsd/dev/sweet_gpu.c
+@@ -1060,11 +1060,21 @@
+ 	return 0;
+ }
+ 
++static volatile uint32_t speed_mem_want, speed_mem_floor;  /* 0399: the floor is the video unit's */
++
+ static int
+ speed_memory(uint32_t khz)
+ {
+-	const uint32_t kv[2] = { 0x007a484bu, khz };            /* "KHz"; "clk2" 0 is the memory's clock */
++	speed_mem_want = khz;
++	const uint32_t kv[2] = { 0x007a484bu, MAX(khz, speed_mem_floor) };      /* "KHz"; "clk2" 0 is the memory's clock */
+ 	return lavender_rpm_req("memory clock", 0x326b6c63u, 0, kv, 1);
++}
++
++int
++sweet_memory_floor(uint32_t khz)
++{
++	speed_mem_floor = khz;
++	return speed_memory(speed_mem_want ? speed_mem_want : speed_mem[0]);
+ }
+ 
+ static void
+diff --git a/bsd/dev/sweet_video.c b/bsd/dev/sweet_video.c
+--- a/bsd/dev/sweet_video.c
++++ b/bsd/dev/sweet_video.c
+@@ -36,12 +36,14 @@
+ extern ppnum_t pmap_find_phys(pmap_t pmap, addr64_t va);
+ extern void IOSleep(unsigned int milliseconds);
+ extern int lavender_rpm_req(const char *what, uint32_t type, uint32_t id, const uint32_t *kv, uint32_t nkv);
++extern int sweet_memory_floor(uint32_t khz);
+ 
+ void sweet_vid_cmd(const char *c, char *out, size_t n);
+ bool sweet_vid_memory(vm_offset_t *va, uint32_t *size);
+ void sweet_vid_sync(uint32_t off, uint32_t n);
+ int sweet_vid_wait(uint32_t pa, uint32_t mask, uint32_t ms, uint32_t *v);
+ bool sweet_vid_queues(uint32_t *pa, uint32_t *size);
++void sweet_vid_closed(void);
+ 
+ #define WINDOWS 8
+ static uint32_t win[2 * WINDOWS], fw[3], protect[4], queues[2], sup[4 * 4], highest, nwin, nsup;
+@@ -133,6 +135,15 @@
+ 	return ok;
+ }
+ 
++/* the program is gone */
++void
++sweet_vid_closed(void)
++{
++	if (nsup != 0) {
++		(void)sweet_memory_floor(0);
++	}
++}
++
+ /* writes back and forgets what the caches hold of it */
+ void
+ sweet_vid_sync(uint32_t off, uint32_t n)
+@@ -181,7 +192,7 @@
+ 
+ /*
+  * r PA [N]             N registers            w|s|c PA V [PA V ...]  write, set bits, clear bits
+- * v TYPE ID KEY V      a vote to the power controller       q  the queues' memory: physical address, size
++ * v TYPE ID KEY V      a vote to the power controller; the memory's clock is shared with the GPU: the higher wish counts (0399)       q  the queues' memory: physical address, size
+  * m SIZE               the memory: physical address, size
+  * fi OFF LEN           the firmware's description (its .mdt) is in the memory there: checked
+  * fs                   the firmware's place is set up and empty
+@@ -239,7 +250,8 @@
+ 		for (uint32_t i = 0; i < nsup; i++) {
+ 			ok = ok || (sup[4 * i] == a[0] && sup[4 * i + 1] == a[1] && sup[4 * i + 2] == a[2] && a[3] <= sup[4 * i + 3]);
+ 		}
+-		snprintf(out, n, "%s", !ok ? "not allowed" : lavender_rpm_req("video supply", a[0], a[1], &a[2], 1) ? "refused" : "ok");
++		snprintf(out, n, "%s", !ok ? "not allowed" :
++		    (a[0] == 0x326b6c63u ? sweet_memory_floor(a[3]) : lavender_rpm_req("video supply", a[0], a[1], &a[2], 1)) ? "refused" : "ok");
+ 		return;
+ 	}
+ 	if (strcmp(op, "q") == 0) {
+diff --git a/iokit/Kernel/arm/SweetCamIn.cpp b/iokit/Kernel/arm/SweetCamIn.cpp
+--- a/iokit/Kernel/arm/SweetCamIn.cpp
++++ b/iokit/Kernel/arm/SweetCamIn.cpp
+@@ -166,6 +166,7 @@
+ extern "C" void sweet_vid_sync(uint32_t off, uint32_t n);
+ extern "C" int sweet_vid_wait(uint32_t pa, uint32_t mask, uint32_t ms, uint32_t *v);
+ extern "C" bool sweet_vid_queues(uint32_t *pa, uint32_t *size);
++extern "C" void sweet_vid_closed(void);
+ #define VIDEO_PROGRAM   0x73777664              /* 'swvd' */
+ static bool video_program;                      /* it is there */
+ extern "C" void sweet_cam_cmd(const char *c, char *out, size_t n);
+@@ -312,6 +313,7 @@
+ 	IOLockLock(camin_lock);
+ 	if (fVideo) {
+ 		fVideo = video_program = false;
++		sweet_vid_closed();
+ 	}
+ 	if (fRuns) {
+ 		fRuns = false;
