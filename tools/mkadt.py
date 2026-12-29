@@ -187,6 +187,18 @@ def camera_node():
     ])
 
 
+def video_node():
+    """Kernel 0397: the video unit (Venus). Registers, clocks and the secure world's number 9 are from the phone's own device tree; the
+    firmware's place is the second part of the memory kept for a processor that is never started (cdsp_fw_region)."""
+    return node('video', [
+        ('AAPL,phandle', u32(0x56494400)),
+        ('windows', u32(0xcc00000, 0x100000, 0xc8c0000, 0x10000, 0xcd00000, 0x40000)),
+        ('firmware', u32(9, 0x94b00000, 0x500000)),
+        ('protect', u32(0, 0x79000000, 0x1000000, 0x28000000)),
+        ('highest', u32(0xd9000000)),
+    ])
+
+
 def isp_node():
     """The camera processor's place in an iPhone's tree. iOS (MobileGestalt still-camera) shows the Camera app only with it."""
     return node('isp', [
@@ -467,7 +479,7 @@ def build(seed=None, qemu=False, highmem=False, native=False, midmem=False):
         ('manufacturer', cstr('Apple Inc.')),
         ('#address-cells', u32(2)),
         ('#size-cells', u32(2)),
-    ], [chosen, defaults, cpus, arm_io, fbcon, buttons] + product + ([pstore, ipa, baseband, sandbox_node(), memory_share_node(), torch_node(), backlight_node(), usb_start_node(), gpu_speed_node(), bluetooth_node(), camera_node()] if lavender else [] if qemu else [ufs]))
+    ], [chosen, defaults, cpus, arm_io, fbcon, buttons] + product + ([pstore, ipa, baseband, sandbox_node(), memory_share_node(), torch_node(), backlight_node(), usb_start_node(), gpu_speed_node(), bluetooth_node(), camera_node(), video_node()] if lavender else [] if qemu else [ufs]))
 
 
 if __name__ == '__main__':
