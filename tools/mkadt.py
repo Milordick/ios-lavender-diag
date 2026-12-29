@@ -202,6 +202,25 @@ def video_node():
     ])
 
 
+def sd_card_node():
+    """Kernel 0400: the microSD slot. Interrupt and supplies are from the phone's own device tree (sdhci@c084000); each supply is
+    {RPM type, id, mA, microvolts (vdd-io also the low one)}."""
+    return node('sd-card', [
+        ('AAPL,phandle', u32(0x53444300)),
+        ('interrupt', u32(125)),
+        ('vdd', u32(0x626f646c, 5, 800, 2950000)),                      # pm660l_l5
+        ('vdd-io', u32(0x626f646c, 2, 22, 2950000, 1800000)),           # pm660l_l2
+    ])
+
+
+def touch_node():
+    """Kernel 0400: the touch panel's line reaches the processor through the pin controller's common interrupt."""
+    return node('touch', [
+        ('AAPL,phandle', u32(0x544f5500)),
+        ('interrupt', u32(208)),
+    ])
+
+
 def isp_node():
     """The camera processor's place in an iPhone's tree. iOS (MobileGestalt still-camera) shows the Camera app only with it."""
     return node('isp', [
@@ -482,7 +501,7 @@ def build(seed=None, qemu=False, highmem=False, native=False, midmem=False):
         ('manufacturer', cstr('Apple Inc.')),
         ('#address-cells', u32(2)),
         ('#size-cells', u32(2)),
-    ], [chosen, defaults, cpus, arm_io, fbcon, buttons] + product + ([pstore, ipa, baseband, sandbox_node(), memory_share_node(), torch_node(), backlight_node(), usb_start_node(), gpu_speed_node(), bluetooth_node(), camera_node(), video_node()] if lavender else [] if qemu else [ufs]))
+    ], [chosen, defaults, cpus, arm_io, fbcon, buttons] + product + ([pstore, ipa, baseband, sandbox_node(), memory_share_node(), torch_node(), backlight_node(), usb_start_node(), gpu_speed_node(), bluetooth_node(), camera_node(), video_node(), sd_card_node(), touch_node()] if lavender else [] if qemu else [ufs]))
 
 
 if __name__ == '__main__':
