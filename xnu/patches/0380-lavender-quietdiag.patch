@@ -1,0 +1,225 @@
+diff --git a/bsd/dev/sweet_sdhc.c b/bsd/dev/sweet_sdhc.c
+index b33d580..4dd6e4c 100644
+--- a/bsd/dev/sweet_sdhc.c
++++ b/bsd/dev/sweet_sdhc.c
+@@ -1090,7 +1090,75 @@ sweet_sdhc_test(void)
+ /* ---- 0154: microSD partition block device, root for rd=sdroot0 ---- */
+ 
+ static LCK_GRP_DECLARE(sweet_sdhc_grp, "sweet_sdhc");
++extern kern_return_t kernel_thread_start(thread_continue_t, void *, thread_t *);
++extern void thread_deallocate(thread_t);
++
+ static LCK_MTX_DECLARE(sweet_sdhc_lock, &sweet_sdhc_grp);
++static volatile char sdhc_owner[32];
++static volatile uint32_t sdhc_owner_op;
++static volatile uint64_t sdhc_owner_t0;
++static volatile int sdhc_contentions;
++static void sdhc_hb_thread(void *, wait_result_t);
++
++static const char *
++sdhc_op_name(uint32_t op)
++{
++	switch (op) {
++	case 1: return "read";
++	case 2: return "write";
++	case 3: return "emmc";
++	case 4: return "sdlog";
++	case 5: return "init";
++	default: return "none";
++	}
++}
++
++static void
++sdhc_owner_set(const char *who, uint32_t op)
++{
++	for (int i = 0; i < 31; i++) {
++		sdhc_owner[i] = who[i];
++		if (who[i] == 0) {
++			break;
++		}
++	}
++	sdhc_owner[31] = 0;
++	sdhc_owner_op = op;
++	sdhc_owner_t0 = op ? mach_absolute_time() : 0;
++}
++
++static void
++sdhc_lock_op(uint32_t op)
++{
++	if (!lck_mtx_try_lock(&sweet_sdhc_lock)) {
++		char me[32];
++		me[0] = 0;
++		proc_selfname(me, sizeof(me));
++		uint64_t t0 = sdhc_owner_t0;
++		uint64_t ms = 0;
++		if (t0 != 0) {
++			uint64_t ns;
++			absolutetime_to_nanoseconds(mach_absolute_time() - t0, &ns);
++			ms = ns / 1000000;
++		}
++		printf("SWEET TR5: SD wait %s op %s held by %s op %s %llu ms\n",
++		    me, sdhc_op_name(op), (const char *)sdhc_owner, sdhc_op_name(sdhc_owner_op),
++		    (unsigned long long)ms);
++		lck_mtx_lock(&sweet_sdhc_lock);
++		sdhc_contentions++;
++	}
++	char me[32];
++	me[0] = 0;
++	proc_selfname(me, sizeof(me));
++	sdhc_owner_set(me, op);
++}
++
++static void
++sdhc_unlock_op(void)
++{
++	sdhc_owner_set("none", 0);
++	lck_mtx_unlock(&sweet_sdhc_lock);
++}
+ 
+ static struct {
+ 	bool ready;
+@@ -1150,7 +1218,7 @@ sdp_strategy(buf_t bp)
+ 	}
+ 	if (tr2_me()) printf("SWEET TR3: sdp <- buf_map va %p\n", vaddr);
+ 	if (tr2_me()) printf("SWEET TR3: sdp -> sdhc lock\n");
+-	lck_mtx_lock(&sweet_sdhc_lock);
++	sdhc_lock_op(rd ? 1 : 2);
+ 	if (tr2_me()) printf("SWEET TR3: sdp sdhc locked\n");
+ 	sh = &sd_host;
+ 	cmd_blksz = BLK;
+@@ -1192,7 +1260,7 @@ sdp_strategy(buf_t bp)
+ 		buf_setresid(bp, count - done);
+ 	}
+ 	sh = &emmc_host;
+-	lck_mtx_unlock(&sweet_sdhc_lock);
++	sdhc_unlock_op();
+ 	buf_unmap(bp);
+ done:
+ 	if (error) {
+@@ -1341,7 +1409,7 @@ sdp_init(void)
+ 	sd_host.dma = dma;
+ 	sd_host.dma_pa = ptoa_64(pn);
+ 
+-	lck_mtx_lock(&sweet_sdhc_lock);
++	sdhc_lock_op(5);
+ 	sh = &sd_host;
+ 	cmd_blksz = BLK;
+ 	error = sd_host.ready ? 0 : sd_init();
+@@ -1374,7 +1442,7 @@ sdp_init(void)
+ 		    sdp.bounce[0], sdp.bounce[1], (uint32_t)sdp.bounce[2] << 8 | sdp.bounce[3]);
+ 	}
+ 	sh = &emmc_host;
+-	lck_mtx_unlock(&sweet_sdhc_lock);
++	sdhc_unlock_op();
+ 	if (error) {
+ 		return error;
+ 	}
+@@ -1408,6 +1476,12 @@ sdp_init(void)
+ 	audio_probe();                  /* 0173: sweetaudio=0 skips it */
+ 	printf("SWEET SDHC: SD \"%s\" first sector 0x%llx, %llu MiB, %s, /dev/sdroot0 major %d\n",
+ 	    want, sdp.first, sdp.nsect >> 11, sdp.rw ? "WRITABLE" : "read-only", sdp.bmajor);
++	{
++		thread_t hbth;
++		if (kernel_thread_start(sdhc_hb_thread, NULL, &hbth) == KERN_SUCCESS) {
++			thread_deallocate(hbth);
++		}
++	}
+ 	return 0;
+ }
+ 
+@@ -1417,6 +1491,41 @@ extern uint32_t sweet_log_copy(uint64_t *pos, char *out, uint32_t max);
+ extern kern_return_t kernel_thread_start(thread_continue_t, void *, thread_t *);
+ extern void thread_deallocate(thread_t);
+ extern int hz;
++extern void sweet_log_append(const char *, int);
++
++static void
++sdhc_hb_thread(void *arg __unused, wait_result_t wr __unused)
++{
++	char b[200];
++	uint64_t start = mach_absolute_time();
++	for (;;) {
++		tsleep(&sdhc_hb_thread, PZERO, "sdhb", hz * 5);
++		char own[32];
++		int i;
++		for (i = 0; i < 31; i++) {
++			own[i] = sdhc_owner[i];
++			if (own[i] == 0) {
++				break;
++			}
++		}
++		own[i] = 0;
++		uint64_t t0 = sdhc_owner_t0;
++		uint64_t held = 0;
++		if (t0 != 0) {
++			uint64_t ns;
++			absolutetime_to_nanoseconds(mach_absolute_time() - t0, &ns);
++			held = ns / 1000000;
++		}
++		uint64_t upns;
++		absolutetime_to_nanoseconds(mach_absolute_time() - start, &upns);
++		int n = snprintf(b, sizeof(b), "SWEET TR5: HB up %llu ms, sd holder %s op %s held %llu ms, waits %d, host %s\n",
++		    (unsigned long long)(upns / 1000000), own, sdhc_op_name(sdhc_owner_op),
++		    (unsigned long long)held, (int)sdhc_contentions, sh ? sh->name : "?");
++		if (n > 0) {
++			sweet_log_append(b, n > (int)sizeof(b) ? (int)sizeof(b) : n);
++		}
++	}
++}
+ 
+ #define SDLOG_RING      (4u << 20)
+ #define SDLOG_HDR_SECT  8u                              /* 4 KiB header */
+@@ -1471,7 +1580,7 @@ sdlog_thread(__unused void *arg, __unused wait_result_t wr)
+ 			from = pos - SDLOG_RING;
+ 		}
+ 		int error = 0;
+-		lck_mtx_lock(&sweet_sdhc_lock);
++		sdhc_lock_op(4);
+ 		sh = &sd_host;
+ 		cmd_blksz = BLK;
+ 		/* dirty ring sectors [from, pos), in at most two runs (wrap) */
+@@ -1496,7 +1605,7 @@ sdlog_thread(__unused void *arg, __unused wait_result_t wr)
+ 			error = sdlog_write(sdlog.lba, 1, hdr);
+ 		}
+ 		sh = &emmc_host;
+-		lck_mtx_unlock(&sweet_sdhc_lock);
++		sdhc_unlock_op();
+ 		if (error) {
+ 			printf("SWEET SDHC: console log write failed (%d), stopping\n", error);
+ 			return;
+@@ -2640,7 +2749,7 @@ lavender_emmc_read_part(const char *want, uint64_t off, void *dst, uint64_t len)
+ 	if (!sd_host.ready) {
+ 		return EAGAIN;                  /* the SD root (and the driver's state) first */
+ 	}
+-	lck_mtx_lock(&sweet_sdhc_lock);
++	sdhc_lock_op(3);
+ 	saved = sh;
+ 	e = emr_init();
+ 	for (i = 0; !e && i < emr.nparts && strcmp(emr.part[i].name, want) != 0; i++) {
+@@ -2667,7 +2776,7 @@ lavender_emmc_read_part(const char *want, uint64_t off, void *dst, uint64_t len)
+ 		}
+ 	}
+ 	sh = saved;
+-	lck_mtx_unlock(&sweet_sdhc_lock);
++	sdhc_unlock_op();
+ 	return e;
+ }
+ #endif /* ARM64_BOARD_CONFIG_SWEET */
+diff --git a/osfmk/console/serial_console.c b/osfmk/console/serial_console.c
+index e101c4a..1a6dbac 100644
+--- a/osfmk/console/serial_console.c
++++ b/osfmk/console/serial_console.c
+@@ -320,7 +320,12 @@ _cnputs(char *c, int size, bool poll)
+ 		quiet = 0;
+ 		PE_parse_boot_argn("sweetquiet", &quiet, sizeof(quiet));
+ 	}
+-	if ((sweet_console_muted || quiet > 0) && !panic_active()) {
++	static int nodraw = -1;
++	if (nodraw < 0) {
++		nodraw = 0;
++		PE_parse_boot_argn("sweetnodraw", &nodraw, sizeof(nodraw));
++	}
++	if ((sweet_console_muted || quiet > 0 || nodraw > 0) && !panic_active()) {
+ 		return;
+ 	}
+ 	if (sweet_log_filter < 0) {
