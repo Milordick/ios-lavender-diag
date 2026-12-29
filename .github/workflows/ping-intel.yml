@@ -3,13 +3,24 @@ on:
   push:
     branches: [ping-intel]
 jobs:
-  i:
+  m13:
+    runs-on: macos-13
+    steps: [{run: "sw_vers; uname -m"}]
+  m14:
+    runs-on: macos-14
+    steps: [{run: "sw_vers; uname -m"}]
+  m15:
+    runs-on: macos-15
+    steps: [{run: "sw_vers; uname -m"}]
+  m15i:
     runs-on: macos-15-intel
-    timeout-minutes: 120
-    steps:
-      - run: sw_vers; uname -m
-  c:
-    runs-on: macos-15-intel
-    steps:
-      - uses: actions/checkout@v4
-      - run: sw_vers
+    steps: [{run: "sw_vers; uname -m"}]
+  m26:
+    runs-on: macos-26
+    steps: [{run: "sw_vers; uname -m"}]
+  m26i:
+    runs-on: macos-26-intel
+    steps: [{run: "sw_vers; uname -m"}]
+  latest:
+    runs-on: macos-latest
+    steps: [{run: "sw_vers; uname -m"}]
