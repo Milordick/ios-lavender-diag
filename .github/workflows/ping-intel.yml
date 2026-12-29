@@ -5,11 +5,11 @@ on:
 jobs:
   i:
     runs-on: macos-15-intel
+    timeout-minutes: 120
     steps:
       - run: sw_vers; uname -m
-  u:
-    runs-on: ubuntu-latest
+  c:
+    runs-on: macos-15-intel
     steps:
-      - run: uname -a
-
-# ping again 1798565450
+      - uses: actions/checkout@v4
+      - run: sw_vers
