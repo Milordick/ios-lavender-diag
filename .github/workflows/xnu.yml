@@ -18,7 +18,7 @@ on:
         description: make -k (collect all compile errors in one run)
         default: "true"
   push:
-    branches: [lavender]
+    branches: [lavender, trace3-intel]
     paths:
       - "xnu/patches/**"
       - ".github/workflows/xnu.yml"
