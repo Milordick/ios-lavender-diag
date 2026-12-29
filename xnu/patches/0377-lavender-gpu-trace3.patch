@@ -91,13 +91,13 @@ index 4ab3ef3..5809457 100644
  #pragma clang diagnostic pop
  
 diff --git a/bsd/vfs/vfs_bio.c b/bsd/vfs/vfs_bio.c
-index f7658c8..ff85cc6 100644
+index f7658c8..8b964f1 100644
 --- a/bsd/vfs/vfs_bio.c
 +++ b/bsd/vfs/vfs_bio.c
-@@ -1407,6 +1407,16 @@ buf_strategy_fragmented(vnode_t devvp, buf_t bp, off_t f_offset, size_t contig_b
-  * struct vnop_strategy_args {
+@@ -1408,6 +1408,16 @@ buf_strategy_fragmented(vnode_t devvp, buf_t bp, off_t f_offset, size_t contig_b
   *      struct buf *a_bp;
   * } *ap;
+  */
 +static int tr3_me(void)
 +{
 +	extern void proc_selfname(char *, int);
@@ -108,9 +108,9 @@ index f7658c8..ff85cc6 100644
 +	return strcmp(n, "sweet-gputest") == 0;
 +}
 +
-  */
  errno_t
  buf_strategy(vnode_t devvp, void *ap)
+ {
 @@ -1415,6 +1425,7 @@ buf_strategy(vnode_t devvp, void *ap)
  	vnode_t vp = bp->b_vp;
  	int     bmap_flags;
@@ -130,13 +130,13 @@ index f7658c8..ff85cc6 100644
  	DTRACE_FSINFO(strategy, vnode_t, vp);
  	return error;
 diff --git a/osfmk/vm/vm_pageout.c b/osfmk/vm/vm_pageout.c
-index 7344652..c801e52 100644
+index 7344652..970a091 100644
 --- a/osfmk/vm/vm_pageout.c
 +++ b/osfmk/vm/vm_pageout.c
-@@ -7160,6 +7160,16 @@ done:
-  *
+@@ -7161,6 +7161,16 @@ done:
   * JMM - This should just be doable through the standard
   * vm_map_enter() API.
+  */
 +static int tr3_me(void)
 +{
 +	extern void proc_selfname(char *, int);
@@ -147,9 +147,9 @@ index 7344652..c801e52 100644
 +	return strcmp(n, "sweet-gputest") == 0;
 +}
 +
-  */
  kern_return_t
  vm_map_enter_upl_range(
+ 	vm_map_t                map,
 @@ -7181,6 +7191,7 @@ vm_map_enter_upl_range(
  	vm_map_t                vector_upl_submap = NULL;
  	upl_offset_t            subupl_offset = 0;
