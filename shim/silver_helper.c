@@ -322,7 +322,7 @@ __attribute__((noreturn)) void silver_helper_main(uint64_t k)
 	__asm__ volatile("isb" ::: "memory");
 	if (helper_mode & 2)
 		mmu_on();
-	wsr("cntkctl_el1", (rsr("cntkctl_el1") & ~0xf4ull) | (1ull << 2) | (13ull << 4));	/* event stream ~0.85 ms */
+	wsr("cntkctl_el1", (rsr("cntkctl_el1") & ~0xf4ull) | (1ull << 2) | (15ull << 4));	/* looks every 3.4 ms; XNU's sev wakes it at once */
 	serve((uint32_t)k);
 }
 

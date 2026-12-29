@@ -488,7 +488,7 @@ request(const uint8_t *d, size_t n)
 }
 
 int
-main(int argc, char **argv)
+main(void)
 {
 	pthread_t th;
 	io_service_t s = IOServiceGetMatchingService(0, IOServiceMatching("SweetBaseband"));
@@ -500,14 +500,6 @@ main(int argc, char **argv)
 		return 1;
 	}
 	pthread_create(&th, NULL, reader, NULL);
-	if (argc > 1 && strcmp(argv[1], "test") == 0) {
-		sleep(1);
-		gps(1);
-		sleep(argc > 2 ? (unsigned)atoi(argv[2]) : 60);
-		gps(0);
-		sleep(1);
-		return 0;
-	}
 	static dispatch_queue_t q;
 	q = dispatch_queue_create("gpsd", NULL);
 	xpc_connection_t c = xpc_connection_create_mach_service("com.apple.gpsd", q, 1);

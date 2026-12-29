@@ -1,13 +1,12 @@
 #!/usr/bin/env python3
-"""Send the Adreno 512 microcode to the phone and run the GPU command test (kernel 0241).
+"""Commands for the GPU driver, and its firmware onto the phone.
 
-    python tools/sweet-gpu.py [FWDIR]           # send a530_pm4.fw + a530_pfp.fw, then "gpu start"
     python tools/sweet-gpu.py --cmd "gpu status"
+    python tools/sweet-gpu.py [FWDIR]           # sends the microcode and the zap shader and has the phone keep them
 
-FWDIR holds a530_pm4.fw and a530_pfp.fw from the phone's vendor partition
-(/vendor/firmware; keep them out of git). The kernel must be booted with
-sweetgpu=1. Same UDP protocol as tools/sweet-adsp.py (port 5142): region 2 is
-PM4, region 3 is PFP. Steps (kernel 0250): status, alloc, viacb N, hw, cp, zap, unsecure, scratch, write.
+FWDIR holds a530_pm4.fw, a530_pfp.fw, a512_zap.mdt and a512_zap.b02 from the phone's own vendor partition (keep them
+out of git). With sweetgpu=2 the kernel starts the GPU from the kept files at the next start. UDP port 5142, as
+tools/sweet-adsp.py.
 """
 import os, socket, struct, sys
 
@@ -54,24 +53,10 @@ if len(sys.argv) == 3 and sys.argv[1] == '--cmd':
     cmd(sys.argv[2])
     sys.exit()
 d = sys.argv[1] if len(sys.argv) > 1 else os.path.join('D:' + os.sep, 'ios-lavender-backup', 'fw-gpu')
-# 0250: regions 4/5 = the zap shader's metadata and its one loadable segment
+# regions 4/5 = the zap shader's metadata and its one loadable segment
 for region, name in ((2, 'a530_pm4.fw'), (3, 'a530_pfp.fw'), (4, 'a512_zap.mdt'), (5, 'a512_zap.b02')):
     data = open(os.path.join(d, name), 'rb').read()
     put(region, data)
     print('%s: %d bytes sent' % (name, len(data)))
-# 0243: one step per command; the step that freezes the phone is the one without an answer
-import time
-# 0244: 'gpu cbs' and 'gpu smmu' touch the SMMU context banks, which froze the phone (boot 191)
-# 0245: cbprobe reads the context banks in a kernel thread; the log shows which one hangs
-# 0247: no context-bank access; streams through bank N left in reset (SCTLR.M=0)
-bank = os.environ.get('GPUBANK', '4')
-# 0253: with sweetgpu=2 and saved firmware the kernel has started the GPU at boot
-st = cmd('gpu status')
-if 'started 0' in st or 'powered 1 started' in st:
-    steps = ('gpu alloc', 'gpu viacb ' + bank, 'gpu hw', 'gpu cp', 'gpu zap', 'gpu unsecure', 'gpu scratch', 'gpu write', 'gpu blit', 'gpu savefw', 'gpu status')
-else:
-    steps = ('gpu status', 'gpu ibtri', 'gpu ibtri', 'gpu tri', 'gpu trishow', 'gpu cs', 'gpu blit', 'gpu status')   # 0269: submissions (never mmutest32: boot 219)
-for c in steps:
-    print(time.strftime('%H:%M:%S'), 'sending', c, flush=True)
-    cmd(c)
-    time.sleep(2)
+cmd('gpu savefw')
+print('Restart the phone: the kernel starts the GPU with these files.')

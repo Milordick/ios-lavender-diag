@@ -266,6 +266,7 @@ def usb_start_node():
     ] + [(W, dwc + 0xc300 + 4 * i, v) for i, v in enumerate((66, 66 << 16 | 388, 454 << 16 | 388, 842 << 16 | 388, 1230 << 16 | 388))]
     ldo = lambda kind, i, uv: (kind, i, 2, 0x6e657773, 1, 0x7675, uv)   # RPM: on, microvolts
     return node('usb-start', [
+        ('interrupt', u32(131)),                                        # the controller's (0401)
         ('AAPL,phandle', u32(0x55530100)),
         ('rpm-requests', u32(*ldo(0x626f646c, 1, 925000), *ldo(0x616f646c, 10, 1800000), *ldo(0x626f646c, 7, 3088000))),
         ('off', u32(*(v for t in off for v in t))),

@@ -7,8 +7,7 @@
  * 10 compass, 4 ambient light, 8 proximity: 0384; and page 0x20, 138: which way up, worked out here, 0379), over the same socket: CoreMotion and CoreBrightness look for these. A sensor only runs while
  * somebody in iOS has asked for its reports.
  * Apple's motion coprocessor is stood in for too (page 0xff0c, 0386): attitude and compass heading (fusion.h), steps (steps.h).
- * Log: sensors and states. "sweet-sensord show": values too, and /private/var/sweet-sensor-test ("x y z" in g, lux, 1 = something near, steps a second) replaces
- * what the sensors say, for tests without anybody turning the phone.
+ * Log: sensors and states. "sweet-sensord show": values too.
  */
 #include <pthread.h>
 #include <errno.h>
@@ -67,8 +66,6 @@ static uint16_t txn = 1;
 static bool show;
 static struct sensor { uint8_t id; char type[17]; uint16_t rate; uint32_t reports; } sensors[16];
 static unsigned nsensors;
-static bool testing;                                    /* the test file's values */
-static double test[6];
 
 #define FUSED(n)    (0xff0cu << 16 | (n))               /* page 0xff0c: what several sensors say together (kernel 0386) */
 #define INNER(n)    (0xffffu << 16 | (n))               /* not a service: a sensor for the fused ones */
@@ -337,7 +334,7 @@ fused_put(uint8_t *b, size_t at, const double *v, int n)
 	}
 }
 
-/* at most once a minute, when north is known well and the value has changed; never with "show", whose test values would spoil it */
+/* at most once a minute, when north is known well and the value has changed; never with "show", which runs beside the real one */
 static void
 fused_save(double now, double sure)
 {
@@ -516,7 +513,7 @@ give(struct service *v, const int32_t *q)
 	}
 	switch (v->usage >> 16 == 0xffff ? v->usage & 0xffff : v->usage) {
 	case ORIENTATION:
-		w[0] = testing ? orientation(test[0], test[1], test[2]) : orientation(-y / 9.80665, -x / 9.80665, z / 9.80665);
+		w[0] = orientation(-y / 9.80665, -x / 9.80665, z / 9.80665);
 		w[1] = w[2] = 0;
 		if (w[0] != 0) {
 			(void)tell(K_VALUES, v->usage, 0, w, sizeof(w));
@@ -527,9 +524,9 @@ give(struct service *v, const int32_t *q)
 		return;
 	case 1:
 	case 3:
-		o[0] = testing ? test[0] : -y / 9.80665;
-		o[1] = testing ? test[1] : -x / 9.80665;
-		o[2] = testing ? test[2] : z / 9.80665;
+		o[0] = -y / 9.80665;
+		o[1] = -x / 9.80665;
+		o[2] = z / 9.80665;
 		break;
 	case 9:
 		o[0] = y * 57.29578;
@@ -542,7 +539,7 @@ give(struct service *v, const int32_t *q)
 		o[2] = -z * 100;
 		break;
 	case 8:                                                 /* 0: nothing near; iOS hears of changes only */
-		w[0] = testing ? test[4] != 0 : q[0] != 0;
+		w[0] = q[0] != 0;
 		if (near != w[0]) {
 			near = w[0];
 			w[1] = w[2] = 0;
@@ -551,7 +548,7 @@ give(struct service *v, const int32_t *q)
 		}
 		return;
 	case 4:
-		o[0] = (testing ? test[3] : x < 0 ? 0 : x) / 65536;     /* a whole number, not 16.16 */
+		o[0] = (x < 0 ? 0 : x) / 65536;     /* a whole number, not 16.16 */
 		static int lux = -1000;                         /* the last one in the log: a new one when it is twice or half that */
 		const int now = (int)(o[0] * 65536);
 		if (now > 2 * lux + 5 || 2 * now + 5 < lux) {
@@ -561,9 +558,7 @@ give(struct service *v, const int32_t *q)
 		break;
 	}
 	if (v->usage == INNER(1)) {
-		/* test: so many steps a second */
-		double k = testing && test[5] > 0 ? 1 + 0.25 * sin(6.28318 * test[5] * walked.t) : 1;
-		st_sample(&walked, o[0] * k, o[1] * k, o[2] * k);
+		st_sample(&walked, o[0], o[1], o[2]);
 		return;
 	}
 	if (v->usage >> 16 == 0xffff) {
@@ -743,15 +738,6 @@ main(int argc, char **argv)
 	show = argc > 1 && strcmp(argv[1], "show") == 0;
 	pthread_create(&t, NULL, receive, NULL);
 	for (;;) {
-		sleep(1);
-		if (show) {
-			FILE *f = fopen("/private/var/sweet-sensor-test", "r");
-			test[4] = test[5] = 0;
-			testing = f != NULL && fscanf(f, "%lf %lf %lf %lf %lf %lf", &test[0], &test[1], &test[2], &test[3],
-			    &test[4], &test[5]) >= 4;
-			if (f != NULL) {
-				fclose(f);
-			}
-		}
+		pause();
 	}
 }

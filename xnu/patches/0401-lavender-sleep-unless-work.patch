@@ -1,0 +1,606 @@
+From: x <x@x>
+Subject: [PATCH] lavender-0401: USB by interrupt, radio loop sleeps, GPU and sound start with the root, test commands out
+
+diff --git a/bsd/dev/sweet_gpu.c b/bsd/dev/sweet_gpu.c
+index cdcdbc3..ef74fbd 100644
+--- a/bsd/dev/sweet_gpu.c
++++ b/bsd/dev/sweet_gpu.c
+@@ -163,29 +163,6 @@ gdsc_on(uint32_t off, const char *name)
+ 	return -1;
+ }
+ 
+-static void
+-smmu_dump(void)
+-{
+-	uint32_t cr0 = rd(smmu, 0x0), idr0 = rd(smmu, 0x20), idr1 = rd(smmu, 0x24);
+-	uint32_t nsmr = idr0 & 0xff, ncb = idr1 & 0xff;
+-	printf("SWEET GPU: smmu sCR0 0x%08x (CLIENTPD %u USFCFG %u) IDR0 0x%08x IDR1 0x%08x sGFSR 0x%08x\n",
+-	    cr0, cr0 & 1, (cr0 >> 10) & 1, idr0, idr1, rd(smmu, 0x48));
+-	if (nsmr > 8) {
+-		nsmr = 8;
+-	}
+-	for (uint32_t i = 0; i < nsmr; i++) {
+-		printf("SWEET GPU: smmu SMR%u 0x%08x S2CR%u 0x%08x\n", i, rd(smmu, 0x800 + 4 * i),
+-		    i, rd(smmu, 0xc00 + 4 * i));
+-	}
+-	/* GR1 is the second page; its size is 64 KiB when IDR1.PAGESIZE is set */
+-	uint32_t pg = (idr1 & (1u << 31)) ? 0x10000 : 0x1000;
+-	if (pg < SMMU_SIZE) {
+-		for (uint32_t i = 0; i < ncb && i < 4; i++) {
+-			printf("SWEET GPU: smmu CBAR%u 0x%08x\n", i, rd(smmu, pg + 4 * i));
+-		}
+-	}
+-}
+-
+ /*
+  * ---- 0241: step 2, the command processor runs one command ----
+  *
+@@ -2326,11 +2303,20 @@ gpu_cmd_locked(const char *c, char *out, size_t n)
+ 	}
+ }
+ 
++extern vnode_t rootvnode;
++volatile bool sweet_gpu_settled;        /* started, or it never will be: the sound processor's turn (sweet_usb.c) */
++
+ static void
+ sweet_gpu_thread(void *arg __unused, wait_result_t wr_ __unused)
+ {
+ 	uint32_t on = 0;
+-	IOSleep(20000);                 /* after the boot's own driver start-up */
++	/* its firmware is on the root file system; how long after that: boot-arg sweetgpuwait, ms */
++	uint32_t ms = 1000;
++	(void)PE_parse_boot_argn("sweetgpuwait", &ms, sizeof(ms));
++	for (int i = 0; i < 600 && rootvnode == NULLVP; i++) {
++		IOSleep(100);
++	}
++	IOSleep(ms);
+ 	gcc = ml_io_map(GCC_PA, GCC_SIZE);
+ 	gpucc = ml_io_map(GPUCC_PA, GPUCC_SIZE);
+ 	gpu = ml_io_map(GPU_PA, GPU_SIZE);
+@@ -2360,7 +2346,6 @@ sweet_gpu_thread(void *arg __unused, wait_result_t wr_ __unused)
+ 	if (branch_on(gpucc, 0x1020, "gpucc_cxo")) {
+ 		goto out;
+ 	}
+-	smmu_dump();                    /* its clocks: cfg_ahb, bimc_gfx, gpu_bimc_gfx; power: gpu_cx */
+ 	/* GX: root clock on (downstream force-enable-root-clk), reset, clamp off, power */
+ 	if (rcg_xo(GPUCC_GFX3D_CMD, "gfx3d")) {
+ 		goto out;
+@@ -2383,32 +2368,12 @@ sweet_gpu_thread(void *arg __unused, wait_result_t wr_ __unused)
+ 		goto out;
+ 	}
+ 	IOSleep(1);
+-	/* GPU control unit: dword index * 4 */
+-	printf("SWEET GPU: RBBM_STATUS 0x%08x STATUS3 0x%08x INT_0_STATUS 0x%08x CP_PFP_ME_CNTL 0x%08x CP_HW_FAULT 0x%08x\n",
+-	    rd(gpu, 0x4f5 * 4), rd(gpu, 0x530 * 4), rd(gpu, 0x4e1 * 4), rd(gpu, 0x832 * 4), rd(gpu, 0xb1a * 4));
+-	uint32_t t0 = rd(gpu, 0x4d2 * 4);
+-	IOSleep(10);
+-	printf("SWEET GPU: always-on counter %u -> %u in 10 ms\n", t0, rd(gpu, 0x4d2 * 4));
+-	wr(gpu, 0xb78 * 4, 0x5a5a1234);                 /* CP_SCRATCH_REG0: plain register write/read */
+-	printf("SWEET GPU: CP_SCRATCH_REG0 wrote 0x5a5a1234 read 0x%08x\n", rd(gpu, 0xb78 * 4));
+-	/*
+-	 * 0240: boot 188: sCR0 0x00200626 (SMMU on, USFCFG 1: unmatched streams
+-	 * fault), SMR0-2 invalid, S2CR 0x000200ff (type fault). So the GPU cannot
+-	 * reach memory as left by the bootloader. Try SMMU off for this client
+-	 * (sCR0.CLIENTPD = 1: every transaction bypasses, the GPU sees physical
+-	 * addresses) and read it back; nothing on the GPU uses memory yet.
+-	 */
+-	if (PE_parse_boot_argn("sweetgpusmmu", &on, sizeof(on)) && on) {
+-		wr(smmu, 0x0, rd(smmu, 0x0) | 1u);
+-		IODelay(10);
+-		printf("SWEET GPU: smmu sCR0 after CLIENTPD write 0x%08x sGFSR 0x%08x\n", rd(smmu, 0x0), rd(smmu, 0x48));
+-	}
+ 	g.powered = 1;
+-	printf("SWEET GPU: probe done\n");
+ 	if (PE_parse_boot_argn("sweetgpu", &on, sizeof(on)) && on == 2) {
+ 		gpu_autostart();
+ 	}
+ out:
++	sweet_gpu_settled = true;
+ 	thread_terminate(current_thread());
+ }
+ 
+@@ -2418,6 +2383,7 @@ sweet_gpu_init(void)
+ 	uint32_t on = 0;
+ 	thread_t thread;
+ 	if (!PE_parse_boot_argn("sweetgpu", &on, sizeof(on)) || on == 0) {
++		sweet_gpu_settled = true;
+ 		return;
+ 	}
+ 	if (kernel_thread_start(sweet_gpu_thread, NULL, &thread) == KERN_SUCCESS) {
+diff --git a/bsd/dev/sweet_ps.c b/bsd/dev/sweet_ps.c
+index 726313b..1eabfb1 100644
+--- a/bsd/dev/sweet_ps.c
++++ b/bsd/dev/sweet_ps.c
+@@ -53,6 +53,7 @@ sweet_ps_one(proc_t p, void *arg)
+ }
+ 
+ extern void sweet_ps(char *out, size_t n);
++extern uint32_t sweet_lse_traps;        /* osfmk/arm64/sleh.c */
+ 
+ void
+ sweet_ps(char *out, size_t n)
+@@ -61,6 +62,6 @@ sweet_ps(char *out, size_t n)
+ 	printf("SPS --- pages free %u active %u inactive %u wired %u speculative %u\n", vm_page_free_count,
+ 	    vm_page_active_count, vm_page_inactive_count, vm_page_wire_count, vm_page_speculative_count);
+ 	proc_iterate(PROC_ALLPROCLIST, sweet_ps_one, &found, NULL, NULL);
+-	snprintf(out, n, "ps: %d processes, %u pages free", found, vm_page_free_count);
++	snprintf(out, n, "ps: %d processes, %u pages free, %u atomics done by hand", found, vm_page_free_count, sweet_lse_traps);
+ }
+ #endif /* ARM64_BOARD_CONFIG_SWEET */
+diff --git a/bsd/dev/sweet_usb.c b/bsd/dev/sweet_usb.c
+index 0fe9e19..81bf674 100644
+--- a/bsd/dev/sweet_usb.c
++++ b/bsd/dev/sweet_usb.c
+@@ -41,6 +41,7 @@
+ #include <netinet/in.h>
+ #include <netinet/tcp.h>
+ 
++#include "sweet_irq.h"
+ /* per event: only with boot-arg sweettrace=1 (bsd/dev/sweet_log.c) */
+ extern int sweet_trace;
+ #define TRACE(...)      do { if (sweet_trace) { printf(__VA_ARGS__); } } while (0)
+@@ -1921,10 +1922,32 @@ ud_switch(void)
+ 	(void)ud_hw_start();
+ }
+ 
++/* the controller has events: the thread takes them and lets it speak up again */
++static bool ud_irq;
++
++static void
++ud_interrupt(__unused void *arg)
++{
++	dwc_wr(GEVNTSIZ, (1u << 31) | UD_EVT_SIZE);
++	thread_wakeup((event_t)&ud.evt_pos);
++}
++
++static void
++ud_wait(void)
++{
++	assert_wait_timeout((event_t)&ud.evt_pos, THREAD_UNINT, ud_irq ? 50 : 1, NSEC_PER_MSEC);
++	if (ud_irq) {
++		dwc_wr(GEVNTSIZ, UD_EVT_SIZE);
++		if ((dwc_rd(GEVNTCOUNT) & 0xffff) != 0) {
++			clear_wait(current_thread(), THREAD_AWAKENED);
++		}
++	}
++	thread_block(THREAD_CONTINUE_NULL);
++}
++
+ static void
+ ud_thread(void *arg __unused, wait_result_t wr __unused)
+ {
+-	uint32_t ticks = 0;
+ 	for (;;) {
+ 		if (ud.iphone && !ud.keep && !ud.seen && mach_absolute_time() > ud.until) {
+ 			printf("SWEET USB: nobody came over the network\n");
+@@ -1956,10 +1979,7 @@ ud_thread(void *arg __unused, wait_result_t wr __unused)
+ 			}
+ 			dwc_wr(GEVNTCOUNT, count);
+ 		}
+-		if ((++ticks % 30000) == 0) {
+-			printf("SWEET USB: ue0 rx %llu tx %llu frames\n", ud.rx_frames, ud.tx_frames);
+-		}
+-		ud_sleep_ms(1);
++		ud_wait();
+ 	}
+ }
+ 
+@@ -2022,19 +2042,10 @@ adsp_scm(uint32_t fn, uint64_t arginfo, uint64_t a0, uint64_t a1, uint64_t a2, u
+ 	return x0;
+ }
+ 
+-/* 0176: the SD log is flushed every 2 s; give each step a chance to reach it */
+-static void
+-adsp_step(const char *what)
+-{
+-	printf("SWEET ADSP: %s\n", what);
+-	delay(2500 * 1000);
+-}
+-
+ static int
+ adsp_setup(void)
+ {
+ 	if (adsp.mdt == 0) {
+-		adsp_step("allocating metadata buffer");
+ 		if (kmem_alloc_contig(kernel_map, &adsp.mdt, ADSP_MDT_MAX, PAGE_MASK, SWEET_DMA_MAX_PN, 0,
+ 		    KMA_DATA | KMA_ZERO | KMA_PERMANENT, VM_KERN_MEMORY_IOKIT) != KERN_SUCCESS) {
+ 			adsp.mdt = 0;
+@@ -2046,7 +2057,6 @@ adsp_setup(void)
+ 	}
+ 	if (adsp.va == 0) {
+ 		printf("SWEET ADSP: metadata ok; mapping region 0x%x + 0x%x from kernel_map\n", ADSP_PA, ADSP_SIZE);
+-		adsp_step("mapping");
+ 		if ((adsp.va = ml_io_map_unmappable(ADSP_PA, ADSP_SIZE, VM_WIMG_IO)) == 0) {
+ 			return ENOMEM;
+ 		}
+@@ -5814,7 +5824,7 @@ sweet_jack_wait(uint32_t last)
+  * after an interrupt.)
+  */
+ extern void sweet_hid_key(int key, int down);
+-static volatile bool jack_btn = true, jack_say;
++static volatile bool jack_btn = true;
+ static uint32_t jack_presses;
+ 
+ static void
+@@ -5857,10 +5867,6 @@ jack_button(bool in)
+ 	v &= 2;
+ 	same = v == last ? same + 1 : 0;
+ 	last = v;
+-	if (jack_say && v != said) {
+-		said = v;
+-		printf("SWEET JACK: microphone line %s\n", v ? "shorted" : "up");
+-	}
+ 	if (same < 2) {                                 /* counts when it is read three times, 20 ms apart: a plug on its way out shorts it too */
+ 		return;
+ 	}
+@@ -6368,12 +6374,6 @@ vt_load(char *out, size_t n)
+ 	snprintf(out, n, "volume table: %s, %u columns, %u bytes, %u steps, step %u", why ? why : "ok", vt.ncols, vt.size, vt.steps, vc_vol);
+ }
+ 
+-static int
+-sweet_hex(char c)
+-{
+-	return c >= '0' && c <= '9' ? c - '0' : c >= 'a' && c <= 'f' ? c - 'a' + 10 : -1;
+-}
+-
+ static void
+ adsp_cmd(const char *c, char *out, size_t n)
+ {
+@@ -6421,55 +6421,8 @@ adsp_cmd(const char *c, char *out, size_t n)
+ 			*(snd_route == 2 ? &vc_hpvol : &vc_vol) = (unsigned)(c[10] - '0');       /* of the output in use */
+ 		}
+ 		snprintf(out, n, "step %u of %u; the ADSP has %u, its answer 0x%x", snd_route == 2 ? vc_hpvol : vc_vol, vt.steps, vc_vol_set, vc_vol_status);
+-	} else if (strncmp(c, "call try", 8) == 0) {    /* 0362: how a call uses the headphones */
+-		if (c[8] == ' ' && c[9] >= '0' && c[9] <= '7' && c[10] == 0) {
+-			vc_try = (uint32_t)(c[9] - '0');
+-		}
+-		snprintf(out, n, "%u wanted, %u in use: %s, %s chain, %s volume table", vc_try, vc.tried, vc_try & 1 ? "one channel" : "two channels",
+-		    vc_try & 2 ? "plain" : "default", vc_try & 4 ? "no" : "with");
+-	} else if (strcmp(c, "call tone") == 0) {       /* 0362: half a second from the ADSP's own tone maker to the call's output */
+-		uint32_t d[5] = { 500, 0, 1336 | (770u << 16), 0x1000 | (1u << 16), VC_RX };
+-		if (vc.step != VC_RUN) {
+-			snprintf(out, n, "no: only while a call's sound is on");
+-		} else {
+-			apr_send_svc(APR_SVC_AFE, 0x00010102u, EAR_CMD + 99, d, sizeof(d));
+-			snprintf(out, n, "sent");
+-		}
+-	} else if (strcmp(c, "diag clear") == 0) {      /* 0352: room for the ADSP's messages from here on */
+-		dg_len = 0;
+-		snprintf(out, n, "ok");
+ 	} else if (strcmp(c, "call table") == 0) {      /* 0351: read the file again */
+ 		vt_load(out, n);
+-	} else if (strncmp(c, "call raw", 8) == 0) {    /* 0351: "call raw SERVICE OPCODE BYTES" (hex) while a call's sound is on */
+-		static uint8_t m[256];
+-		uint32_t v[2] = { 0, 0 }, k = 0, nib = 0;
+-		const char *p = c + 8;
+-		for (int i = 0; i < 2; i++) {
+-			while (*p == ' ') {
+-				p++;
+-			}
+-			for (; sweet_hex(*p) >= 0; p++) {
+-				v[i] = v[i] << 4 | (uint32_t)sweet_hex(*p);
+-			}
+-		}
+-		while (*p == ' ') {
+-			p++;
+-		}
+-		bzero(m, sizeof(m));
+-		for (; sweet_hex(*p) >= 0 && nib < 2 * sizeof(m); p++, nib++) {
+-			m[nib / 2] |= (uint8_t)(sweet_hex(*p) << (nib & 1 ? 0 : 4));
+-		}
+-		if (c[8] == 0) {
+-			k = (uint32_t)snprintf(out, n, "answer %u: 0x%x, %u bytes:", vc_raw.n, vc_raw.op, vc_raw.len);
+-			for (uint32_t i = 0; i < MIN(vc_raw.len, 32u) && k + 4 < n; i++) {
+-				k += (uint32_t)snprintf(out + k, n - k, " %02x", vc_raw.b[i]);
+-			}
+-		} else if (v[0] < 9 || v[0] > 11 || v[1] == 0 || vc.step != VC_RUN) {
+-			snprintf(out, n, "no: service 9 to b, and only while a call's sound is on");
+-		} else {
+-			snd_cmd((uint8_t)v[0], v[1], 0, (uint16_t)vc.ports[v[0] - 9], VC_CMD + 55, m, nib / 2);
+-			snprintf(out, n, "sent, %u bytes", nib / 2);
+-		}
+ 	} else if (strcmp(c, "call off") == 0) {
+ 		vc.want = 0;
+ 		snprintf(out, n, "ok");
+@@ -6480,25 +6433,9 @@ adsp_cmd(const char *c, char *out, size_t n)
+ 	} else if (strcmp(c, "jack") == 0) {            /* 0335 */
+ 		snprintf(out, n, "headphone jack: %s, %s, button pressed %u times", jack_in ? "plugged in" : "empty",
+ 		    jack_mic ? "with a microphone" : "no microphone seen", jack_presses);
+-	} else if (strcmp(c, "jack say 0") == 0 || strcmp(c, "jack say 1") == 0) {      /* 0356: each new button value in the log */
+-		jack_say = c[9] == '1';
+-		snprintf(out, n, "ok");
+ 	} else if (strcmp(c, "jack mic 0") == 0 || strcmp(c, "jack mic 1") == 0) {      /* 0357: may the cable's microphone be used */
+ 		mic_cable = c[9] == '1';
+ 		snprintf(out, n, "ok; now from %s", mic_from == 2 ? "the cable" : mic_from == 1 ? "the phone" : "none");
+-	} else if (strcmp(c, "jack path") == 0) {       /* 0358: the outputs' registers as they are now, into the log */
+-		ear_dump("now");
+-		snprintf(out, n, "in the log; step %u, %s, port %s", ear_step, ear_hp ? "headphones" : "earpiece", ear.up ? "on" : "off");
+-	} else if (strncmp(c, "jack usage ", 11) == 0 && strlen(c) == 16 && c[13] == ' ') {     /* "jack usage PP UU", hex: what the button sends */
+-		extern uint32_t sweet_hid_cable;
+-		uint32_t v = 0;
+-		for (unsigned i = 11; i < 16; i++) {
+-			if (i != 13) {
+-				v = v << 4 | (uint32_t)(c[i] <= '9' ? c[i] - '0' : (c[i] | 32) - 'a' + 10);
+-			}
+-		}
+-		sweet_hid_cable = (v & 0xff00) << 8 | (v & 0xff);
+-		snprintf(out, n, "page 0x%x, usage 0x%x", sweet_hid_cable >> 16, sweet_hid_cable & 0xffff);
+ 	} else if (strcmp(c, "jack press") == 0) {      /* the button, from the PC */
+ 		sweet_hid_key(4, 1);
+ 		ud_sleep_ms(120);
+@@ -6507,46 +6444,9 @@ adsp_cmd(const char *c, char *out, size_t n)
+ 	} else if (strcmp(c, "jack button 0") == 0 || strcmp(c, "jack button 1") == 0) {
+ 		jack_btn = c[12] == '1';
+ 		snprintf(out, n, "ok");
+-	} else if (strncmp(c, "jack reg ", 9) == 0) {   /* 0356: "jack reg ADDRESS [MASK VALUE]" (hex): bias, detector, microphone inputs */
+-		uint32_t v[3] = { 0, 0, 0 }, k = 0;
+-		uint8_t was = 0, now = 0;
+-		int e;
+-		for (const char *p = c + 9; *p != 0 && k < 3; k++) {
+-			while (*p == ' ') {
+-				p++;
+-			}
+-			if (sweet_hex(*p) < 0) {
+-				break;
+-			}
+-			for (; sweet_hex(*p) >= 0; p++) {
+-				v[k] = v[k] << 4 | (uint32_t)sweet_hex(*p);
+-			}
+-		}
+-		if (!((v[0] >= 0xf046 && v[0] <= 0xf053) || (v[0] >= 0xf140 && v[0] <= 0xf167)) || v[1] > 0xff || v[2] > 0xff || k == 0 || k == 2) {
+-			snprintf(out, n, "no: f046 to f053, f140 to f167");
+-			return;
+-		}
+-		e = lavender_codec_read(v[0], &was);
+-		if (k == 3) {
+-			e |= lavender_codec_bits(v[0], (uint8_t)v[1], (uint8_t)v[2]);
+-		}
+-		e |= lavender_codec_read(v[0], &now);
+-		snprintf(out, n, "%04x: %02x -> %02x (%d)", v[0], was, now, e);
+ 	} else if (strncmp(c, "hpvol ", 6) == 0 && c[6] >= '0' && c[6] <= '6' && c[7] >= '0' && c[7] <= '9' && c[8] == 0) {
+ 		hp_vol = -((c[6] - '0') * 10 + c[7] - '0');
+ 		snprintf(out, n, "headphones: %d dB from the next start on", hp_vol);
+-	} else if (strcmp(c, "codec") == 0) {           /* 0332: how often a read goes wrong */
+-		extern void lavender_codec_check(char *out, size_t n);
+-		lavender_codec_check(out, n);
+-	} else if (strcmp(c, "ear") == 0 || strcmp(c, "hp") == 0) {      /* 0328: 2 s of tone from the earpiece; 0335: headphones */
+-		if (ear_step != 0 || !mic_steady()) {
+-			snprintf(out, n, "busy");
+-		} else {
+-			ear_hp = c[0] == 'h';
+-			ear_mono = false;
+-			ear_cmd = true;
+-			snprintf(out, n, "ok");
+-		}
+ 	} else if (strcmp(c, "crash") == 0) {
+ 		char why[80];
+ 		adsp_crash_reason(why, sizeof(why));
+@@ -6612,9 +6512,6 @@ adsp_cmd(const char *c, char *out, size_t n)
+ 		adsp.state = 2;
+ 		adsp_watch_start();
+ 		snprintf(out, n, "auth_and_reset ok: ADSP started (%llu bytes), SMEM watch started", adsp.bytes);
+-	} else if (strcmp(c, "watch") == 0) {
+-		adsp_watch_start();
+-		snprintf(out, n, "SMEM watch started (state %d)", adsp.state);
+ 	} else if (strcmp(c, "shutdown") == 0) {
+ 		rc = adsp_scm(SCM_FNID(2, 6), 1, ADSP_PAS, 0, 0, &r1);
+ 		adsp.state = 0;
+@@ -6652,9 +6549,9 @@ adsp_card_thread(void *arg __unused, wait_result_t wr __unused)
+ 	vfs_context_t ctx = vfs_context_kernel();
+ 	uint32_t files = 1, total = 0, h[3];
+ 	const char *why = NULL;
+-	ud_sleep_ms(30000);                     /* after the GPU's start (20 s) */
+-	for (int i = 0; i < 60 && rootvnode == NULLVP; i++) {
+-		ud_sleep_ms(1000);
++	extern volatile bool sweet_gpu_settled; /* sweet_gpu.c: its start and this one both talk to TrustZone */
++	for (int i = 0; i < 900 && (rootvnode == NULLVP || !sweet_gpu_settled); i++) {
++		ud_sleep_ms(100);
+ 	}
+ 	if (rootvnode == NULLVP || adsp.state != 0) {
+ 		return;
+@@ -6975,7 +6872,7 @@ ud_hw_start(void)
+ 	usb_mark("event buffer");
+ 	dwc_wr(GEVNTADRLO, (uint32_t)(ud.dma_pa + UD_EVT));
+ 	dwc_wr(GEVNTADRHI, (uint32_t)((ud.dma_pa + UD_EVT) >> 32));
+-	dwc_wr(GEVNTSIZ, (1u << 31) | UD_EVT_SIZE);     /* interrupt masked: polled */
++	dwc_wr(GEVNTSIZ, (1u << 31) | UD_EVT_SIZE);     /* masked until ud_wait() */
+ 	dwc_wr(GEVNTCOUNT, dwc_rd(GEVNTCOUNT) & 0xffff);
+ 	ud.evt_pos = 0;
+ 
+@@ -7299,6 +7196,12 @@ sweet_usb_gadget_start(vm_offset_t dwc)
+ 	if (!ud_hw_start()) {
+ 		return;
+ 	}
++	DTEntry e = NULL;
++	uint32_t spi = 0;
++	if (SecureDTLookupEntry(NULL, "/usb-start", &e) == kSuccess && usb_words(e, "interrupt", &spi, 1) == 1) {
++		ud_irq = sweet_irq_add(spi, false, ud_interrupt, NULL) == 0;
++	}
++	printf("SWEET USB: %s\n", ud_irq ? "interrupt" : "no interrupt: every ms");
+ 	if (kernel_thread_start(ud_thread, NULL, &thread) == KERN_SUCCESS) {
+ 		thread_deallocate(thread);
+ 	}
+diff --git a/iokit/Kernel/arm/TopazModem.cpp b/iokit/Kernel/arm/TopazModem.cpp
+index c490ee2..571e52e 100644
+--- a/iokit/Kernel/arm/TopazModem.cpp
++++ b/iokit/Kernel/arm/TopazModem.cpp
+@@ -595,6 +595,15 @@ static bool q_hello_sent, q_hello_rx, q_announced;
+ static struct { uint32_t svc, inst, node, port; } q_srv[64];
+ static unsigned q_srv_count, g_rx_msgs, g_tx_msgs, q_resumes;
+ static unsigned g_ms;                           /* watch time, for the log */
++/* something came in or is to go out: the watch loop looks every millisecond for a while, else every 5 */
++static volatile uint32_t g_busy;
++
++static void
++busy_wake(void)
++{
++	g_busy = g_busy + 1;
++	thread_wakeup((event_t)&g_busy);
++}
+ 
+ static uint32_t
+ rx_avail(void)
+@@ -1072,7 +1081,7 @@ glink_start(struct smem_part_hdr *part)
+ 	return true;
+ }
+ 
+-/* one pass, every millisecond from the watch loop */
++/* one pass, from the watch loop */
+ static void
+ glink_poll(struct smem_part_hdr *part, unsigned ms)
+ {
+@@ -1086,6 +1095,7 @@ glink_poll(struct smem_part_hdr *part, unsigned ms)
+ 		}
+ 	}
+ 	for (int i = 0; i < 64 && g_rx != NULL && rx_one(); i++) {
++		g_busy = g_busy + 1;
+ 	}
+ 	txq_pump();
+ 	if (chan_up() && !g_intents_sent) {
+@@ -1103,9 +1113,6 @@ glink_poll(struct smem_part_hdr *part, unsigned ms)
+ 			q_announced = true;
+ 		}
+ 	}
+-	if (ms == 3000 && g_rx == NULL) {
+-		smem_list(part, "t=3000 ms, no modem RX FIFO: apps<->modem SMEM");
+-	}
+ 	/* nobody opened IPCRTR after 2 s: open it from our side */
+ 	if (ms >= 2000 && !g_open_sent && g_rx != NULL) {
+ 		LOG("t=%u ms: modem did not open IPCRTR, opening it", ms);
+@@ -3649,6 +3656,9 @@ ce_poll(void)
+ 			any = true;
+ 		}
+ 	}
++	if (any) {
++		g_busy = g_busy + 1;
++	}
+ 	return any;
+ }
+ 
+@@ -6085,6 +6095,8 @@ topaz_wlan_transmit(const uint8_t *frame, size_t length)
+ 	IOSimpleLockUnlock(etxq_lock);
+ 	if (!ok) {
+ 		tx_drop++;
++	} else {
++		busy_wake();
+ 	}
+ 	return ok;
+ }
+@@ -6217,26 +6229,6 @@ radio_poll(unsigned ms)
+ 	if (api_ready) {
+ 		w_join_poll();
+ 		w_tx_pump();
+-		/* joined: one line a second for a minute, to see when the radio thread stops */
+-		static uint32_t beat_ms, beats;
+-		if (s_state == S_UP && beats < 120 && g_ms - beat_ms >= 1000) {
+-			beat_ms = g_ms;
+-			beats++;
+-			LOG("t=%u ms: radio beat %u: htt msgs %u msdus %u (in-order %u, offload %u, frag %u, skipped %u), tx sent %u done %u fail %u",
+-			    g_ms, beats, htt_msgs, htt_msdus, htt_inord_msgs, htt_inord_offload, htt_inord_frag, htt_skipped, tx_sent,
+-			    tx_done, tx_fail);
+-			char tc[160];
+-			size_t n = 0;
+-			tc[0] = 0;
+-			for (unsigned t = 0; t < 32 && n + 12 < sizeof(tc); t++) {
+-				if (htt_type_count[t] != 0) {
+-					n += (size_t)snprintf(tc + n, sizeof(tc) - n, " %02x:%u", t, htt_type_count[t]);
+-				}
+-			}
+-			if (n != 0) {
+-				LOG("t=%u ms: radio beat %u: other htt types%s", g_ms, beats, tc);
+-			}
+-		}
+ 	}
+ 	if (scan_started && !scanning && api_scan_asked && (s_state == S_IDLE || s_state == S_UP) && s_td_step == TD_NONE) {
+ 		api_scan_asked = false;
+@@ -6478,6 +6470,7 @@ sweet_qmi_send(uint32_t client, const void *d, uint32_t len)    /* len 0: the cl
+ 		qmx_tx[i].len = len;
+ 		qmx_tx[i].port = PORT_QMX + client;
+ 		qmx_tx_tail++;
++		busy_wake();
+ 	}
+ 	IOSimpleLockUnlock(qmx_lock);
+ 	if (!room && p != NULL) {
+@@ -7072,14 +7065,19 @@ ipa_drain(struct ipa_pipe *p, uint64_t *bytes)
+ static void
+ ipa_poll(uint32_t ms)
+ {
+-	static uint32_t said;
++	static uint32_t said, said_ms;
+ 	if (!ipa_ok) {
+ 		return;
+ 	}
+-	ipa_lan_n += ipa_drain(&ipa_lan, NULL);
+-	ipa_wrx_n += ipa_drain(&ipa_wrx, &ipa_wrx_bytes);
+-	if (ms % 10000 == 0 && said != ipa_lan_n + ipa_wrx_n + ipa_tx_n) {
++	uint32_t lan = ipa_drain(&ipa_lan, NULL), wan = ipa_drain(&ipa_wrx, &ipa_wrx_bytes);
++	if (lan + wan != 0) {
++		g_busy = g_busy + 1;
++	}
++	ipa_lan_n += lan;
++	ipa_wrx_n += wan;
++	if (ms - said_ms >= 60000 && said != ipa_lan_n + ipa_wrx_n + ipa_tx_n) {
+ 		said = ipa_lan_n + ipa_wrx_n + ipa_tx_n;
++		said_ms = ms;
+ 		LOG("t=%u ms: ipa: from the modem %u buffers, %llu bytes, %u commands; to it %u packets (%u taken, %u refused); unrouted %u",
+ 		    ms, ipa_wrx_n, (unsigned long long)ipa_wrx_bytes, ipa_qmap_cmds, ipa_tx_n, ipa_pipe_pos(&ipa_wtx), ipa_tx_full, ipa_lan_n);
+ 	}
+@@ -7316,7 +7314,10 @@ modem_watch(struct smem_part_hdr *part, unsigned seconds)
+ 	}
+ 	ipa_out = smp2p_add_out(out, "ipa", 0);
+ 	bool glink = false;
+-	for (unsigned ms = 0; seconds == 0 || ms < seconds * 1000; ms++) {
++	const uint64_t t0 = mach_absolute_time();
++	unsigned last = 0;
++	uint32_t seen = 0;
++	for (unsigned ms = 0; seconds == 0 || ms < seconds * 1000;) {
+ 		if (ready && !glink) {
+ 			glink = glink_start(part);
+ 			if (!glink) {
+@@ -7329,9 +7330,6 @@ modem_watch(struct smem_part_hdr *part, unsigned seconds)
+ 			qmx_poll();
+ 			ipa_poll(ms);
+ 		}
+-		if (glink && (ms == 3000 || ms == 20000)) {
+-			glink_summary();                /* early, before the iOS UI covers the console */
+-		}
+ 		if (in == NULL) {
+ 			uint32_t sz = 0;
+ 			in = (struct smp2p_hdr *)smem_get(part, ITEM_SMP2P_IN, &sz);
+@@ -7381,7 +7379,18 @@ modem_watch(struct smem_part_hdr *part, unsigned seconds)
+ 			}
+ 			ipa_last = v;
+ 		}
+-		IOSleep(1);
++		if (g_busy != seen || ms < 60000 || scanning || (s_state != S_IDLE && s_state != S_UP)) {
++			last = ms;
++		}
++		seen = g_busy;
++		assert_wait_timeout((event_t)&g_busy, THREAD_UNINT, ms - last < 200 ? 1 : 5, NSEC_PER_MSEC);
++		if (g_busy != seen) {
++			clear_wait(current_thread(), THREAD_AWAKENED);
++		}
++		(void)thread_block(THREAD_CONTINUE_NULL);
++		uint64_t ns;
++		absolutetime_to_nanoseconds(mach_absolute_time() - t0, &ns);
++		ms = (unsigned)(ns / NSEC_PER_MSEC);
+ 	}
+ 	LOG("watch done: slave-kernel %08x, %s", sk_last, ready ? "READY" : "NOT ready");
+ 	if (glink) {
+diff --git a/osfmk/arm64/sleh.c b/osfmk/arm64/sleh.c
+index 7e11186..3671691 100644
+--- a/osfmk/arm64/sleh.c
++++ b/osfmk/arm64/sleh.c
+@@ -888,9 +888,12 @@ extern int _sweet_lse_x(user_addr_t, uint32_t, uint64_t, uint64_t, uint64_t *);
+  * (machine_routines_asm.s); returns false for anything else (CASP stays
+  * EXC_BAD_INSTRUCTION).
+  */
++uint32_t sweet_lse_traps;               /* about how many: "gpu ps" (bsd/dev/sweet_ps.c) */
++
+ static bool
+ sweet_emulate_lse(arm_saved_state_t *state, uint32_t instr)
+ {
++	sweet_lse_traps++;
+ 	uint32_t size = instr >> 30;
+ 	uint32_t rs = (instr >> 16) & 31, rn = (instr >> 5) & 31, rt = instr & 31;
+ 	uint64_t mask = size == 3 ? ~0ULL : (1ULL << (8 << size)) - 1;

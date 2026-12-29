@@ -7,8 +7,6 @@
  * firmware's interface ("HFI" 3xx) as Linux's venus driver describes them.
  *
  * Programs give their pictures through a socket (vided.h); the encoder iOS sees is venc.c, inside mediaserverd. One encoder at a time.
- *
- * Test: a line "W H FPS PICTURES CODEC(4 or 5) KBIT" in /private/var/sweet-video-go encodes a moving pattern into /private/var/sweet-video.out.
  */
 #include <CoreFoundation/CoreFoundation.h>
 #include <IOKit/IOKitLib.h>
@@ -624,98 +622,7 @@ encoder_close(void)
 	(void)session_command(0x10008, 0x20007, "ending");
 }
 
-static bool
-give_input(uint32_t i, uint64_t us)
-{
-	sync_memory(enc.in[i], enc.in_size);
-	enc.busy[i] = true;
-	return order((uint32_t[]){ 64, 0x211004, SESSION, 0, (uint32_t)(us >> 32), (uint32_t)us, 0, 0, 0, enc.in_size, enc.in_size, 0, i,
-	    memory_pa + enc.in[i], 0, 0 });
-}
-
 /* ---- test ---- */
-
-static void
-pattern(uint8_t *y, uint32_t w, uint32_t h, uint32_t stride, uint32_t rows, uint32_t t)
-{
-	uint8_t *c = y + stride * rows;
-	for (uint32_t j = 0; j < h; j++) {
-		for (uint32_t i = 0; i < w; i++) {
-			const uint32_t dx = i - (t * 8) % w, dy = j - h / 3;
-			y[j * stride + i] = dx < 96 && dy < 96 ? 235 : (uint8_t)(16 + (i * 200 / w + (j & 64 ? 20 : 0)));
-		}
-	}
-	for (uint32_t j = 0; j < h / 2; j++) {
-		for (uint32_t i = 0; i < w / 2; i++) {
-			c[j * stride + 2 * i] = (uint8_t)(64 + 128 * i / (w / 2));
-			c[j * stride + 2 * i + 1] = (uint8_t)(64 + 128 * j / (h / 2));
-		}
-	}
-}
-
-static void
-test(const struct setup *s, uint32_t pictures)
-{
-	uint32_t p[256], given = 0, got = 0;
-	uint64_t bytes = 0;
-	if (!encoder_open(s)) {
-		return;
-	}
-	FILE *f = fopen("/private/var/sweet-video.out", "wb");
-	const bool fast = pictures >= 1000;                     /* the pictures are drawn once: for the unit's speed */
-	for (uint32_t i = 0; i < enc.nin; i++) {
-		pattern(memory + enc.in[i], s->w, s->h, enc.stride, enc.rows, i);
-	}
-	const uint64_t t0 = clock_gettime_nsec_np(CLOCK_UPTIME_RAW);
-	while (got < pictures) {
-		for (uint32_t i = 0; i < enc.nin && given < pictures; i++) {
-			if (!enc.busy[i]) {
-				if (!fast && given >= enc.nin) {
-					pattern(memory + enc.in[i], s->w, s->h, enc.stride, enc.rows, given);
-				}
-				(void)give_input(i, (uint64_t)given * 1000000 / s->fps);
-				given++;
-			}
-		}
-		if (message(p, 256, 1000) == 0) {
-			(void)expect(0, p, 256, 0, "a picture");
-			break;
-		}
-		if (p[1] == 0x221007) {                 /* {error, offset, length, tag, address} */
-			if (p[3] != 0) {
-				say("a picture in: error %x", p[3]);
-			}
-			if (p[6] < enc.nin) {
-				enc.busy[p[6]] = false;
-			}
-		} else if (p[1] == 0x221008) {          /* {time 2, error, flags, mark 2, statistics, offset, room, length, tags 2, kind, address} */
-			const uint32_t i = p[14], n = p[12], off = p[10];
-			if (got < 4 || p[5] != 0) {
-				say("a picture out: error %x, flags %x, %u bytes at %u, kind %x, buffer %u", p[5], p[6], n, off, p[15], i);
-			}
-			if (i < enc.nout && n <= enc.out_size && off <= enc.out_size - n) {
-				sync_memory(enc.out[i], (off + n + 0x3fff) & ~0x3fffu);
-				if (f != NULL) {
-					fwrite(memory + enc.out[i] + off, 1, n, f);
-				}
-				bytes += n;
-				got += (p[6] & 0x80) == 0 && n != 0;       /* not the parameters alone */
-				(void)give_output(i);
-			}
-		} else {
-			say("message %x: %08x %08x %08x", p[1], p[3], p[4], p[5]);
-			if (p[1] == 0x21001 && (p[3] == 1 || p[3] == 2)) {
-				break;
-			}
-		}
-	}
-	const double ms = (clock_gettime_nsec_np(CLOCK_UPTIME_RAW) - t0) / 1e6;
-	say("%u of %u pictures of %u x %u, %llu bytes, %.0f ms: %.1f a second", got, pictures, s->w, s->h, bytes, ms, got * 1000 / ms);
-	if (f != NULL) {
-		fclose(f);
-	}
-	encoder_close();
-}
 
 /* ---- programs ---- */
 
@@ -1100,28 +1007,8 @@ main(void)
 	(void)signal(SIGPIPE, SIG_IGN);
 	const int knock = door();
 	for (; memory != NULL && queues != NULL;) {
-		struct setup t = { 0 };
-		uint32_t pictures = 0, kbit = 0;
-		FILE *f = fopen("/private/var/sweet-video-go", "r");
-		if (f != NULL && fscanf(f, "%u %u %u %u %u %u", &t.w, &t.h, &t.fps, &pictures, &t.codec, &kbit) == 6) {
-			fclose(f);
-			(void)remove("/private/var/sweet-video-go");
-			sync();                         /* should the phone stop now, the test is not repeated */
-			t.bits = kbit * 1000;
-			t.idr = t.fps;
-			say("starting");
-			if (ready()) {
-				if (t.w >= 128 && t.w <= 1920 && t.h >= 128 && t.h <= 1920 && t.fps != 0) {
-					test(&t, pictures);
-				}
-				idle();
-			}
-			say("test over");
-		} else if (f != NULL) {
-			fclose(f);
-		}
 		struct pollfd w = { knock, POLLIN, 0 };
-		if (poll(&w, 1, 1000) == 1) {
+		if (poll(&w, 1, -1) == 1) {
 			const int fd = accept(knock, NULL, NULL);
 			pthread_t th;
 			if (fd >= 0 && (pthread_create(&th, NULL, program, (void *)(intptr_t)fd) != 0 || pthread_detach(th) != 0)) {

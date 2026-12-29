@@ -97,7 +97,6 @@ static struct sensor {
 	uint32_t framereg;                              /* a picture's length in lines: more for longer exposures */
 	uint32_t mains;                                 /* Hz: lamps pulse twice as often; exposures last whole pulses */
 	uint32_t turned;                                /* 180: the sensor is mounted the other way round */
-	uint32_t keep;                                  /* for tuning: so many raw pictures are kept with a photo (/private/var/sweet-raw-N) */
 	uint32_t full;                                  /* up to this gain a photo is taken with all points */
 } sensors[CHANNELS], *now = &sensors[0];                /* by iOS's channel: 0 back, 2 front; the one in use */
 #define conf (*now)
@@ -142,7 +141,7 @@ settings(void)
 			continue;
 		}
 		if (sscanf(l, "full %u", &conf.full) == 1 || sscanf(l, "frame %x", &conf.framereg) == 1 ||
-		    sscanf(l, "mains %u", &conf.mains) == 1 || sscanf(l, "turned %u", &conf.turned) == 1 || sscanf(l, "keep %u", &conf.keep) == 1) {
+		    sscanf(l, "mains %u", &conf.mains) == 1 || sscanf(l, "turned %u", &conf.turned) == 1) {
 			continue;
 		}
 		double d[10];
@@ -1519,31 +1518,6 @@ mean_of(const uint8_t *raw, const struct mode *m)
  */
 static _Atomic bool developing;
 
-/* raw pictures to files, for tuning on a computer */
-static uint32_t keeping;
-static void
-keep_raw(const uint8_t *raw, const struct mode *m, uint32_t n)
-{
-	const uint32_t size = row_of(m) * m->h, w = m->w, h = m->h, l = lines, g = gain;
-	uint8_t *c = malloc(size);
-	if (c == NULL) {
-		return;
-	}
-	memcpy(c, raw, size);
-	const double r = balance[0], b = balance[2], d = digital;
-	dispatch_async(dispatch_get_global_queue(QOS_CLASS_UTILITY, 0), ^{
-		char name[64];
-		snprintf(name, sizeof(name), "/private/var/sweet-raw-%u", n);
-		FILE *f = fopen(name, "wb");
-		if (f != NULL) {
-			(void)fwrite(c, 1, size, f);
-			fclose(f);
-		}
-		say("raw %u: %u x %u, %u lines, gain %x x %.2f, white %.3f %.3f", n, w, h, l, g, d, r, b);
-		free(c);
-	});
-}
-
 static void
 photo(const struct mode *m, const uint8_t *raw, uint32_t number, uint64_t when)
 {
@@ -1574,10 +1548,6 @@ photo(const struct mode *m, const uint8_t *raw, uint32_t number, uint64_t when)
 		raw = memory;
 	}
 	const struct mode *u = all && after != 0 ? f : m;
-	if (conf.keep != 0) {
-		keep_raw(raw, u, 0);
-		keeping = 1;
-	}
 	const uint32_t size = row_of(u) * u->h;
 	uint8_t *copy = all && after == 0 ? NULL : malloc(size);
 	struct picture p = { malloc(u->w * u->h), malloc(u->w * u->h / 2), 0, 0, true };
@@ -1689,24 +1659,9 @@ run(const struct mode *m)
 		if (conf.turned != 0) {
 			turn(&p);
 		}
-		/* the last pictures' brightness, to see blinking */
-		static uint16_t row[32];
-		row[number % 32] = (uint16_t)(mean_of(raw, m) * 10);
-		if (number % 100 == 99) {
-			char t[32 * 6 + 1] = "";
-			for (uint32_t i = 0; i < 32; i++) {
-				snprintf(t + strlen(t), sizeof(t) - strlen(t), " %u", row[(number + 1 + i) % 32]);
-			}
-			say("ten times the brightness of 32 pictures:%s; %u lines, gain %x", t, lines, gain);
-		}
 		const uint64_t t1 = clock_gettime_nsec_np(CLOCK_UPTIME_RAW);
 		finished(number, when, &p);
 		const uint64_t t2 = clock_gettime_nsec_np(CLOCK_UPTIME_RAW);
-		if (keeping != 0 && keeping < conf.keep) {
-			keep_raw(raw, m, keeping++);
-		} else {
-			keeping = 0;
-		}
 		if (!developing && focus.state == 0 && photo_wanted()) {
 			photo(m, raw, number, when);
 		} else {

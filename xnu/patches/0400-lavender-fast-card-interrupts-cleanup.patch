@@ -10023,10 +10023,10 @@ index 4cf2807..d1ec237 100644
  		    args->scalarInputCount > 0 ? args->scalarInput[0] : 0,
  		    args->scalarInputCount > 1 ? args->scalarInput[1] : 0,
 diff --git a/iokit/Kernel/arm/SweetFramebuffer.cpp b/iokit/Kernel/arm/SweetFramebuffer.cpp
-index 7b472a2..0d8b3e5 100644
+index 7b472a2..2a827b8 100644
 --- a/iokit/Kernel/arm/SweetFramebuffer.cpp
 +++ b/iokit/Kernel/arm/SweetFramebuffer.cpp
-@@ -36,9 +36,13 @@
+@@ -36,15 +36,18 @@
   */
  #include "SweetSurface.h"
  
@@ -10041,7 +10041,14 @@ index 7b472a2..0d8b3e5 100644
  
  extern "C" int sweet_console_muted;     /* osfmk/console/serial_console.c */
  extern "C" void sweet_console_retarget(vm_offset_t va);   /* osfmk/console/video_console.c */
-@@ -218,7 +222,6 @@ public:
+ extern "C" void (*sweet_console_show_hook)(void);
+-extern "C" void topaz_modem_init(void);
+-extern "C" void sweet_busy_init(void);              /* iokit/Kernel/arm/SweetBusy.cpp (boot-arg sweetbusy=N) */             /* iokit/Kernel/arm/TopazModem.cpp (boot-arg modem=1) */
++extern "C" void topaz_modem_init(void);              /* iokit/Kernel/arm/TopazModem.cpp (boot-arg modem=1) */
+ extern "C" int sweet_console_copy_dirty(void *dst);
+ extern "C" void sweet_scanout_allow_high(void);    /* SweetSurface.cpp (0256) */
+ extern "C" uint64_t sweet_flip_target(uint64_t base);    /* 0294: sweet_gpu.c */
+@@ -218,7 +221,6 @@ public:
  	volatile uint32_t *fVig0;
  	volatile uint32_t *fCtl0;
  	volatile uint32_t *fIntf1;      /* INTF_1 (DSI0) timing engine: refresh diagnostics */
@@ -10049,7 +10056,15 @@ index 7b472a2..0d8b3e5 100644
  	uint64_t      fScanPhys;      /* what VIG0 currently fetches */
  	uint32_t      fScanStride;
  	uint32_t      fBootSrc, fBootStride;
-@@ -694,12 +697,6 @@ AppleCLCD::vsyncFired(OSObject *owner, IOTimerEventSource *sender)
+@@ -457,7 +459,6 @@ AppleCLCD::start(IOService *provider)
+ 		return false;
+ 	}
+ 	topaz_modem_init();
+-	sweet_busy_init();
+ 	PE_current_console(&video);
+ 	fPhys = video.v_baseAddr;
+ 	fWidth = (uint32_t)video.v_width;
+@@ -694,12 +695,6 @@ AppleCLCD::vsyncFired(OSObject *owner, IOTimerEventSource *sender)
  		    (IOMobileFramebufferUserClient *)fb->fClients->getObject(i);
  		client->notify(SWEET_FB_NOTIFY_VSYNC, values, 6);
  	}
@@ -10062,7 +10077,7 @@ index 7b472a2..0d8b3e5 100644
  	if (fb->fPowerOff) {
  		/*
  		 * topaz: fade in cached memory and flip whole frames to the MDP.
-@@ -749,12 +746,6 @@ AppleCLCD::vsyncFired(OSObject *owner, IOTimerEventSource *sender)
+@@ -749,12 +744,6 @@ AppleCLCD::vsyncFired(OSObject *owner, IOTimerEventSource *sender)
  		sender->setTimeoutUS(SWEET_FB_VSYNC_US);
  		return;
  	}
@@ -10075,7 +10090,7 @@ index 7b472a2..0d8b3e5 100644
  	bool flush = fb->fDirty && count >= fb->fNextFlush && fb->silverIdle();
  	if (flush) {
  		fb->fNextFlush = count + fb->fFlushTicks;
-@@ -870,10 +861,6 @@ AppleCLCD::swap(const uint8_t *rec)
+@@ -870,10 +859,6 @@ AppleCLCD::swap(const uint8_t *rec)
  		}
  	}
  	memcpy(fPending, rec, SWEET_FB_SWAP_REC_SIZE);
@@ -10086,7 +10101,7 @@ index 7b472a2..0d8b3e5 100644
  	fDirty = true;
  	SweetSurface *dropped[4];
  	memcpy(dropped, fPendHold, sizeof(dropped));      /* replaced before shown */
-@@ -993,7 +980,7 @@ AppleCLCD::setPanelLevel(uint32_t level)
+@@ -993,7 +978,7 @@ AppleCLCD::setPanelLevel(uint32_t level)
  	IOLockUnlock(fBlLock);
  	static uint32_t logs;
  	if (logs++ < 8 || !done) {
@@ -10095,7 +10110,7 @@ index 7b472a2..0d8b3e5 100644
  	}
  }
  
-@@ -1068,7 +1055,7 @@ sweet_bl_log(const char *who, OSDictionary *d)
+@@ -1068,7 +1053,7 @@ sweet_bl_log(const char *who, OSDictionary *d)
  		OSObject *v = d->getObject(k);
  		OSNumber *n = OSDynamicCast(OSNumber, v);
  		if (logs++ < 300) {
@@ -10104,7 +10119,7 @@ index 7b472a2..0d8b3e5 100644
  			    v ? v->getMetaClass()->getClassName() : "null", n ? n->unsigned64BitValue() : 0);
  		}
  	}
-@@ -1455,9 +1442,7 @@ AppleCLCD::present(const uint8_t *rec)
+@@ -1455,9 +1440,7 @@ AppleCLCD::present(const uint8_t *rec)
  	if (by_gpu) {
  		sweet_fbst_gpu++;
  	} else if (nl == 1) {
@@ -10114,7 +10129,7 @@ index 7b472a2..0d8b3e5 100644
  	}
  	if (by_gpu) {
  		if (!fConsolePaused) {
-@@ -1612,7 +1597,7 @@ AppleCLCD::silverStart(void)
+@@ -1612,7 +1595,7 @@ AppleCLCD::silverStart(void)
  	}
  	silverLog("start");
  	if (want == 0) {
@@ -10123,7 +10138,7 @@ index 7b472a2..0d8b3e5 100644
  		return;
  	}
  	uint64_t hb[SILVERBOX_MAX];
-@@ -1704,7 +1689,6 @@ AppleCLCD::silverLog(const char *why)
+@@ -1704,7 +1687,6 @@ AppleCLCD::silverLog(const char *why)
  void
  AppleCLCD::silverPost(void)
  {
@@ -10131,7 +10146,7 @@ index 7b472a2..0d8b3e5 100644
  	sbw64(SB_SRC, fShadowPhys);
  	sbw64(SB_DST, fPhys);
  	sbw32(SB_SSTRIDE, fRowBytes);
-@@ -1716,11 +1700,6 @@ AppleCLCD::silverPost(void)
+@@ -1716,11 +1698,6 @@ AppleCLCD::silverPost(void)
  	sbw64(SB_REQ, ++fSilverReq);
  	__asm__ volatile ("dsb sy; sev" ::: "memory");
  	fSilverPosted = mach_absolute_time();
@@ -10143,7 +10158,7 @@ index 7b472a2..0d8b3e5 100644
  }
  
  bool
-@@ -1850,7 +1829,7 @@ IOMobileFramebufferUserClient::externalMethod(uint32_t selector, IOExternalMetho
+@@ -1850,7 +1827,7 @@ IOMobileFramebufferUserClient::externalMethod(uint32_t selector, IOExternalMetho
  			IOLockUnlock(fFB->fLock);
  			char name[32];
  			proc_selfname(name, sizeof(name));
@@ -10152,7 +10167,7 @@ index 7b472a2..0d8b3e5 100644
  			    args->scalarInput[0] ? "on" : "off");
  		}
  		break;
-@@ -1904,7 +1883,7 @@ IOMobileFramebufferUserClient::externalMethod(uint32_t selector, IOExternalMetho
+@@ -1904,7 +1881,7 @@ IOMobileFramebufferUserClient::externalMethod(uint32_t selector, IOExternalMetho
  		}
  		char name[32];
  		proc_selfname(name, sizeof(name));
