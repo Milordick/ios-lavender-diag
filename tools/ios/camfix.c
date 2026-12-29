@@ -28,6 +28,7 @@
 #include <stdbool.h>
 #include <stdio.h>
 #include <stdlib.h>
+#define LOG "/private/var/sweet-mediaserverd.log"
 #include "hook.h"
 #include "scale.h"
 
@@ -179,7 +180,7 @@ rotate_sub(VTPixelRotationSessionRef s, CVPixelBufferRef src, CGRect from, CVPix
 	if (!done) {
 		static uint32_t refused;
 		if (refused++ < 20) {
-			fprintf(stderr, "sweet-camfix: not done: %.3fx%.3f at %.3f,%.3f of %zux%zu -> %.3fx%.3f at %.3f,%.3f of %zux%zu, %d degrees\n",
+			note("not done: %.3fx%.3f at %.3f,%.3f of %zux%zu -> %.3fx%.3f at %.3f,%.3f of %zux%zu, %d degrees\n",
 			    from.size.width, from.size.height, from.origin.x, from.origin.y, CVPixelBufferGetWidth(src), CVPixelBufferGetHeight(src),
 			    to.size.width, to.size.height, to.origin.x, to.origin.y, CVPixelBufferGetWidth(dst), CVPixelBufferGetHeight(dst), turned);
 		}
@@ -189,7 +190,7 @@ rotate_sub(VTPixelRotationSessionRef s, CVPixelBufferRef src, CGRect from, CVPix
 	if (count++ % 300 == 0) {
 		mach_timebase_info_data_t b;
 		mach_timebase_info(&b);
-		fprintf(stderr, "sweet-camfix: picture %u: %.0fx%.0f at %.0f,%.0f -> %.0fx%.0f, %d degrees, flips %d %d: %llu us\n", count,
+		note("picture %u: %.0fx%.0f at %.0f,%.0f -> %.0fx%.0f, %d degrees, flips %d %d: %llu us\n", count,
 		    from.size.width, from.size.height, from.origin.x, from.origin.y, to.size.width, to.size.height, turned, fh, fv,
 		    (mach_absolute_time() - t0) * b.numer / b.denom / 1000);
 	}
@@ -205,7 +206,7 @@ prepare(id self, SEL s)
 	if (object_getIvar(self, filter) == NULL) {
 		static bool told;
 		if (!told) {
-			fprintf(stderr, "sweet-camfix: no pictures of the filters: no Metal here\n");
+			note("no pictures of the filters: no Metal here\n");
 			told = true;
 		}
 		parent_prepare(self, s);
@@ -248,13 +249,27 @@ step(id out, const char *what, CMSampleBufferRef b)
 {
 	const id to = ASK(ASK(ASK(out, "consumer"), "input"), "node"), from = ASK(out, "node");
 	const CVImageBufferRef i = b != NULL ? CMSampleBufferGetImageBuffer(b) : NULL;
-	fprintf(stderr, "sweet-camfix: %s %s -> %s, %zux%zu\n", what, from != NULL ? object_getClassName(from) : "?",
+	note("%s %s -> %s, %zux%zu\n", what, from != NULL ? object_getClassName(from) : "?",
 	    to != NULL ? object_getClassName(to) : "nobody", i != NULL ? CVPixelBufferGetWidth(i) : 0, i != NULL ? CVPixelBufferGetHeight(i) : 0);
 }
 
 static void
 traced_sample(id self, SEL s, CMSampleBufferRef b)
 {
+	/* every way: its first pictures and each 100th */
+	static struct { id out; uint32_t n; } ways[64];
+	uint32_t i = 0;
+	while (i < 64 && ways[i].out != self && ways[i].out != NULL) {
+		i++;
+	}
+	if (i < 64) {
+		ways[i].out = self;
+		if (ways[i].n++ < 2 || ways[i].n % 100 == 0) {
+			char t[40];
+			snprintf(t, sizeof(t), "%u:", ways[i].n);
+			step(self, t, b);
+		}
+	}
 	if (b != NULL && CMGetAttachment(b, CFSTR("BWStillImageCaptureSettings"), NULL) != NULL) {
 		step(self, "photo", b);
 	}
@@ -265,7 +280,11 @@ static void
 traced_error(id self, SEL s, id e)
 {
 	step(self, "ERROR", NULL);
-	CFShow((CFTypeRef)e);
+	CFStringRef t = CFCopyDescription((CFTypeRef)e);
+	char c[300] = "";
+	(void)CFStringGetCString(t, c, sizeof(c), kCFStringEncodingUTF8);
+	note("  %s\n", c);
+	CFRelease(t);
 	emit_error(self, s, e);
 }
 
@@ -303,7 +322,35 @@ trace(void)
 			method_setImplementation(m, t[i].new);
 		}
 	}
-	fprintf(stderr, "sweet-camfix: photos are traced\n");
+	note("photos are traced\n");
+}
+
+/*
+ * Steadying a video (BWVISNode) is a program for Apple's GPU and wants each picture with the movement the camera processor measured
+ * meanwhile: recordings waited for it for ever. No connection asks for it, no format offers it.
+ */
+static int
+none(id self, SEL s)
+{
+	(void)self; (void)s;
+	return 0;
+}
+
+static void
+unsteady(void)
+{
+	const struct { const char *name, *method; } t[] = {
+		{ "FigVideoCaptureConnectionConfiguration", "videoStabilizationMethod" }, { "FigVideoCaptureConnectionConfiguration", "videoStabilizationType" },
+		{ "FigCaptureSourceVideoFormat", "isStabilizationModeSupported:" }, { "FigCaptureSourceVideoFormat", "isIrisVideoStabilizationSupported" },
+	};
+	for (uint32_t i = 0; i < 4; i++) {
+		const Class c = objc_getClass(t[i].name);
+		const Method m = c != NULL ? class_getInstanceMethod(c, sel_registerName(t[i].method)) : NULL;
+		if (m != NULL) {
+			method_setImplementation(m, (IMP)none);
+		}
+		note("%s %s\n", t[i].method, m != NULL ? "is 0" : "is not there");
+	}
 }
 
 /* the classes are there when CMCapture is; asked again until then */
@@ -321,6 +368,7 @@ filters(void *times)
 		return;
 	}
 	trace();
+	unsteady();
 	const Class gnr = objc_getClass("BWGNRNode");
 	const Method reduce = gnr != NULL ? class_getInstanceMethod(gnr, sel_registerName("renderSampleBuffer:forInput:")) : NULL;
 	if (reduce != NULL) {
@@ -332,7 +380,7 @@ filters(void *times)
 		mic_prepare = (void (*)(id, SEL))class_getMethodImplementation(mic, s);
 		class_replaceMethod(mic, s, (IMP)microphone, "v16@0:8");
 	}
-	fprintf(stderr, "sweet-camfix: the microphone's node: %s\n", gap != NULL ? "no silence for gaps" : "not as expected");
+	note("the microphone's node: %s\n", gap != NULL ? "no silence for gaps" : "not as expected");
 	const Method m = class_getInstanceMethod(c, s);
 	filter = class_getInstanceVariable(c, "_filter");
 	parent_prepare = (void (*)(id, SEL))class_getMethodImplementation(class_getSuperclass(c), s);
@@ -340,12 +388,15 @@ filters(void *times)
 		real_prepare = (void (*)(id, SEL))method_getImplementation(m);
 		method_setImplementation(m, (IMP)prepare);
 	}
-	fprintf(stderr, "sweet-camfix: the filters' node: %s\n", real_prepare != NULL ? "guarded" : "not as expected");
+	note("the filters' node: %s\n", real_prepare != NULL ? "guarded" : "not as expected");
 }
+
+extern void sweet_venc(void);                            /* venc.c: the video encoder */
 
 __attribute__((constructor)) static void
 sweet_camfix(void)
 {
 	filters(NULL);
-	fprintf(stderr, "sweet-camfix: turning and scaling: %d\n", hook((const void *)VTPixelRotationSessionRotateSubImage, (const void *)rotate_sub));
+	sweet_venc();
+	note("turning and scaling: %d\n", hook((const void *)VTPixelRotationSessionRotateSubImage, (const void *)rotate_sub));
 }

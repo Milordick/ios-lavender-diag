@@ -6,12 +6,14 @@
  */
 #include <mach/mach_time.h>
 #include <dispatch/dispatch.h>
+#include <fcntl.h>
 #include <pthread.h>
 #include <pthread/qos.h>
 #include <stdarg.h>
 #include <stdbool.h>
 #include <stdint.h>
 #include <stdio.h>
+#include <sys/file.h>
 #include <sys/stat.h>
 #include <stdlib.h>
 #include <string.h>
@@ -366,6 +368,25 @@ sensor_power(bool on)
 	usleep(20000);
 }
 
+/* the PLL is the video encoder's too (vided.c): whoever leaves last takes the vote back */
+static void
+pll(bool on)
+{
+	static int f = -1;
+	if (f < 0) {
+		f = open("/private/var/sweet-mmpll0.lock", O_RDWR | O_CREAT, 0644);
+	}
+	if (on) {
+		(void)flock(f, LOCK_SH);
+		SET(MMCC + 0x1f0, 1);
+	} else {
+		if (flock(f, LOCK_EX | LOCK_NB) == 0) {
+			CLR(MMCC + 0x1f0, 1);
+		}
+		(void)flock(f, LOCK_UN);
+	}
+}
+
 static const uint32_t decoder_clocks[3][3] = { { 0x30bc, 0x30b4, 0x30d4 }, { 0x3128, 0x3124, 0x3144 }, { 0x3188, 0x3184, 0x31a4 } };
 
 static void
@@ -373,7 +394,7 @@ receive(void)
 {
 	static const uint32_t dec[3] = { 0x3090, 0x3100, 0x3160 }, tim[3] = { 0x3000, 0x3030, 0x3060 };
 	const uint32_t p = conf.port, *d = decoder_clocks[p];
-	SET(MMCC + 0x1f0, 1);
+	pll(true);
 	(void)until(MMCC + 0xc000, 1u << 31, 1u << 31, "MMPLL0");
 	branch(0xe004, true);
 	branch(0xe008, true);
@@ -409,7 +430,7 @@ receiver_off(void)
 	for (unsigned i = 0; i < sizeof(b) / 4; i++) {
 		branch(b[i], false);
 	}
-	CLR(MMCC + 0x1f0, 1);
+	pll(false);
 }
 
 /* how long the receiver waits at the start of a line, by the link's speed */

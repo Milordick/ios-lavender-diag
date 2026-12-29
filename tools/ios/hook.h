@@ -6,8 +6,9 @@
 #include <mach/mach.h>
 #include <stdint.h>
 #include <string.h>
+#include <unistd.h>
 
-static kern_return_t
+__attribute__((unused)) static kern_return_t
 hook(const void *old, const void *new)
 {
 	const struct { uint32_t ldr, br; uint64_t to; } __attribute__((packed)) jump = { 0x58000050, 0xd61f0200, (uint64_t)new };  /* ldr x16, 8; br x16 */
@@ -21,3 +22,28 @@ hook(const void *old, const void *new)
 	}
 	return e;
 }
+
+/* a program's messages: into LOG if that file is there (its user may not make one), else to the error output */
+#include <stdarg.h>
+#include <stdio.h>
+#include <time.h>
+#ifdef LOG
+__attribute__((format(printf, 1, 2), unused)) static void
+note(const char *f, ...)
+{
+	static FILE *log;
+	va_list a;
+	if (log == NULL) {
+		log = fopen(LOG, "r+");
+		log = log == NULL ? stderr : log;
+		(void)ftruncate(fileno(log), 0);
+	}
+	flockfile(log);
+	fprintf(log, "%10.3f ", clock_gettime_nsec_np(CLOCK_UPTIME_RAW) / 1e9);
+	va_start(a, f);
+	vfprintf(log, f, a);
+	va_end(a);
+	fflush(log);
+	funlockfile(log);
+}
+#endif
