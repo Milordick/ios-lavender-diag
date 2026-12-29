@@ -3,7 +3,7 @@
 set -e
 D=${D:-$(dirname "$0")}
 SDK=${SDK:-$HOME/theos-sdks/iPhoneOS16.5.sdk}
-for n in bluetool gpsd sensord; do
+for n in bluetool gpsd sensord vided; do
 	clang -target arm64-apple-ios16.0 -isysroot "$SDK" -O2 -Wall -Wextra -fblocks -fuse-ld=lld -Wl,-adhoc_codesign \
 	    -o "$1/$n" "$D/$n.c" -framework IOKit -framework CoreFoundation
 done
