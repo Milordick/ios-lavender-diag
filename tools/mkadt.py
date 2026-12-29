@@ -196,6 +196,8 @@ def video_node():
         ('firmware', u32(9, 0x94b00000, 0x500000)),
         ('protect', u32(0, 0x79000000, 0x1000000, 0x28000000)),
         ('highest', u32(0xd9000000)),
+        ('queues', u32(0x94a10000, 0xf0000)),                           # the first part has the GPU's start program in its first page
+        ('supplies', u32(0x69786d6d, 0, 0x7a484b, 500000)),              # the multimedia bus clock
     ])
 
 

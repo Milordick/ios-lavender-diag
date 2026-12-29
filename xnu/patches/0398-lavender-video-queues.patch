@@ -1,0 +1,136 @@
+From: x <x@x>
+Subject: [PATCH] lavender-0398: the video unit: uncached queues, votes
+
+diff --git a/bsd/dev/sweet_video.c b/bsd/dev/sweet_video.c
+--- a/bsd/dev/sweet_video.c
++++ b/bsd/dev/sweet_video.c
+@@ -11,6 +11,8 @@
+  *   firmware  {secure world's number of the unit, physical address, size}
+  *   protect   {start, size, start, size}: address ranges of protected content, told to the secure world
+  *   highest   the hardware reaches no memory from here on
++ *   queues    {physical address, size}: memory of nobody else for the queues shared with the firmware, never cached (0398)
++ *   supplies  {type, id, key, largest value} ...: votes to the power controller (0398)
+  * Nothing is touched at boot. A client of AppleH10CamIn of type 'swvd' sends
+  * the commands (SweetCamIn.cpp).
+  */
+@@ -33,14 +35,16 @@
+ extern vm_offset_t ml_io_map_unmappable(vm_offset_t phys_addr, vm_size_t size, unsigned int flags);
+ extern ppnum_t pmap_find_phys(pmap_t pmap, addr64_t va);
+ extern void IOSleep(unsigned int milliseconds);
++extern int lavender_rpm_req(const char *what, uint32_t type, uint32_t id, const uint32_t *kv, uint32_t nkv);
+ 
+ void sweet_vid_cmd(const char *c, char *out, size_t n);
+ bool sweet_vid_memory(vm_offset_t *va, uint32_t *size);
+ void sweet_vid_sync(uint32_t off, uint32_t n);
+ int sweet_vid_wait(uint32_t pa, uint32_t mask, uint32_t ms, uint32_t *v);
++bool sweet_vid_queues(uint32_t *pa, uint32_t *size);
+ 
+ #define WINDOWS 8
+-static uint32_t win[2 * WINDOWS], fw[3], protect[4], highest, nwin;
++static uint32_t win[2 * WINDOWS], fw[3], protect[4], queues[2], sup[4 * 4], highest, nwin, nsup;
+ static vm_offset_t win_va[WINDOWS], fw_va;
+ static vm_offset_t buf;                         /* memory for the hardware */
+ static uint32_t buf_pa, buf_size;
+@@ -68,6 +72,8 @@
+ 		if (SecureDTLookupEntry(NULL, "/video", &e) == kSuccess) {
+ 			nwin = words(e, "windows", win, 2 * WINDOWS) / 2;
+ 			have_protect = words(e, "protect", protect, 4) == 4;
++			nsup = words(e, "supplies", sup, 4 * 4) / 4;
++			(void)words(e, "queues", queues, 2);
+ 			state = nwin && words(e, "firmware", fw, 3) == 3 && words(e, "highest", &highest, 1) == 1 ? 1 : -1;
+ 		}
+ 	}
+@@ -118,6 +124,15 @@
+ 	return buf != 0;
+ }
+ 
++bool
++sweet_vid_queues(uint32_t *pa, uint32_t *size)
++{
++	const bool ok = ready() && queues[1] != 0;
++	*pa = queues[0];
++	*size = queues[1];
++	return ok;
++}
++
+ /* writes back and forgets what the caches hold of it */
+ void
+ sweet_vid_sync(uint32_t off, uint32_t n)
+@@ -166,6 +181,7 @@
+ 
+ /*
+  * r PA [N]             N registers            w|s|c PA V [PA V ...]  write, set bits, clear bits
++ * v TYPE ID KEY V      a vote to the power controller       q  the queues' memory: physical address, size
+  * m SIZE               the memory: physical address, size
+  * fi OFF LEN           the firmware's description (its .mdt) is in the memory there: checked
+  * fs                   the firmware's place is set up and empty
+@@ -175,7 +191,7 @@
+ void
+ sweet_vid_cmd(const char *c, char *out, size_t n)
+ {
+-	uint32_t a[3] = { 0 }, na = 0, len = 0;
++	uint32_t a[4] = { 0 }, na = 0, len = 0;
+ 	uint64_t rc = 0, r1 = 0;
+ 	const char *p = c;
+ 	char op[3] = { 0 };
+@@ -183,7 +199,7 @@
+ 		op[i] = *p++;
+ 	}
+ 	const char *args = p;
+-	while (na < 3 && number(&p, &a[na])) {
++	while (na < 4 && number(&p, &a[na])) {
+ 		na++;
+ 	}
+ 	if (!ready()) {
+@@ -216,6 +232,18 @@
+ 			done++;
+ 		}
+ 		snprintf(out, n, "ok %u", done);
++		return;
++	}
++	if (strcmp(op, "v") == 0 && na == 4) {
++		bool ok = false;
++		for (uint32_t i = 0; i < nsup; i++) {
++			ok = ok || (sup[4 * i] == a[0] && sup[4 * i + 1] == a[1] && sup[4 * i + 2] == a[2] && a[3] <= sup[4 * i + 3]);
++		}
++		snprintf(out, n, "%s", !ok ? "not allowed" : lavender_rpm_req("video supply", a[0], a[1], &a[2], 1) ? "refused" : "ok");
++		return;
++	}
++	if (strcmp(op, "q") == 0) {
++		snprintf(out, n, "%08x %x", queues[0], queues[1]);
+ 		return;
+ 	}
+ 	if (strcmp(op, "m") == 0) {
+diff --git a/iokit/Kernel/arm/SweetCamIn.cpp b/iokit/Kernel/arm/SweetCamIn.cpp
+--- a/iokit/Kernel/arm/SweetCamIn.cpp
++++ b/iokit/Kernel/arm/SweetCamIn.cpp
+@@ -158,12 +158,14 @@
+  *   sel 5  {u32 op, u32 offset, bytes}: what iOS's command op gets back at that place from now on; op | 0x10000: selector op's structure
+  *   memory 0: the picture memory (after the command "m SIZE")
+  *
+- * 0397: a client of type 'swvd' (one at a time, root) has sel 0, 3, 4 and memory 0 of the video unit instead (sweet_video.c).
++ * 0397: a client of type 'swvd' (one at a time, root) has sel 0, 3, 4 and memory 0 of the video unit instead (sweet_video.c);
++ *   0398: memory 1: the queues shared with its firmware, not cached
+  */
+ extern "C" void sweet_vid_cmd(const char *c, char *out, size_t n);
+ extern "C" bool sweet_vid_memory(vm_offset_t *va, uint32_t *size);
+ extern "C" void sweet_vid_sync(uint32_t off, uint32_t n);
+ extern "C" int sweet_vid_wait(uint32_t pa, uint32_t mask, uint32_t ms, uint32_t *v);
++extern "C" bool sweet_vid_queues(uint32_t *pa, uint32_t *size);
+ #define VIDEO_PROGRAM   0x73777664              /* 'swvd' */
+ static bool video_program;                      /* it is there */
+ extern "C" void sweet_cam_cmd(const char *c, char *out, size_t n);
+@@ -344,7 +346,12 @@
+ SweetCameraClient::clientMemoryForType(UInt32 type, IOOptionBits *options, IOMemoryDescriptor **memory)
+ {
+ 	vm_offset_t va;
+-	uint32_t size;
++	uint32_t size, pa;
++	if (fVideo && type == 1 && sweet_vid_queues(&pa, &size)) {
++		*memory = IOMemoryDescriptor::withAddressRange(pa, size, kIOMemoryTypePhysical64 | kIODirectionInOut, NULL);
++		*options = kIOMapWriteCombineCache;
++		return *memory != NULL ? kIOReturnSuccess : kIOReturnNoMemory;
++	}
+ 	if (type != 0 || !(fVideo ? sweet_vid_memory : sweet_cam_memory)(&va, &size)) {
+ 		return kIOReturnNotReady;
+ 	}
