@@ -15,7 +15,7 @@ static bool (*with_default)(CFStringRef, bool);         /* the same answer by an
 static bool
 answer(CFStringRef q)
 {
-	if (q != NULL && (CFEqual(q, CFSTR("AVGQHEVCEncodingCapability")) || CFEqual(q, CFSTR("AVGQSupportsIrisCapture")))) {
+	if (q != NULL && CFEqual(q, CFSTR("AVGQHEVCEncodingCapability"))) {
 		return false;
 	}
 	return with_default(q, false);

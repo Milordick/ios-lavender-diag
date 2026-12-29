@@ -298,6 +298,37 @@ traced_dropped(id self, SEL s, id d)
 	emit_dropped(self, s, d);
 }
 
+/*
+ * with "2" there: CMCapture's own messages too. They are switched by words in its data (places of build 20H392) and go through
+ * fig_log_emit(stream, level, kind, pack, size, more).
+ */
+static char *(*compose)(const void *, size_t, char *, size_t);
+
+static void
+emitted(uint64_t a, uint32_t b, uint32_t c, const void *pack, size_t size, uint64_t d)
+{
+	char t[1200] = "";
+	(void)a; (void)b; (void)c; (void)d;
+	if (compose != NULL) {
+		(void)compose(pack, size, t, sizeof(t));
+	}
+	note("%s\n", t);
+}
+
+static void
+messages(void)
+{
+	static const uint16_t words[] = { 0x210 };        /* BWIrisStagingNode */
+	const uintptr_t slide = (uintptr_t)VTPixelRotationSessionRotateSubImage - 0x194ee453c;
+	const void *emit = dlsym(RTLD_DEFAULT, "fig_log_emit");
+	compose = (char *(*)(const void *, size_t, char *, size_t))dlsym(RTLD_DEFAULT, "os_log_pack_compose");
+	for (uint32_t i = 0; i < sizeof(words) / 2; i++) {
+		*(volatile uint32_t *)(slide + 0x1dd5ea000 + words[i]) = 1;
+	}
+	emit = emit != NULL ? emit : (const void *)(slide + 0x191633e40);
+	note("CMCapture's messages: %d, %s\n", hook(emit, (const void *)emitted), compose != NULL ? "in words" : "no words");
+}
+
 static void
 trace(void)
 {
@@ -308,8 +339,11 @@ trace(void)
 		(void)read(f, &on, 1);
 		close(f);
 	}
-	if (c == NULL || on != '1') {
+	if (c == NULL || (on != '1' && on != '2')) {
 		return;
+	}
+	if (on == '2') {
+		messages();
 	}
 	const struct { const char *name; IMP new; void *old; } t[] = {
 		{ "emitSampleBuffer:", (IMP)traced_sample, &emit_sample }, { "emitNodeError:", (IMP)traced_error, &emit_error },
