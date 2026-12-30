@@ -50,7 +50,7 @@ jobs:
     # GitHub retired macos-14 (Xcode 15). macos-15's oldest Xcode is 16.0, whose iig
     # emits IORPC.kernelContent: patch 0140 backports that field to xnu-8796.
     # The Deps step still selects the oldest installed Xcode (fewest new-clang changes).
-    runs-on: macos-15-intel
+    runs-on: macos-26-intel
     timeout-minutes: 120
     steps:
       - uses: actions/checkout@v4
