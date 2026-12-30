@@ -1,0 +1,214 @@
+From: x <x@x>
+Subject: [PATCH] lavender-0407: gpu fps (how long frames stay on the panel), gpu sample NAME (where the threads of a program are)
+
+diff --git a/bsd/dev/sweet_gpu.c b/bsd/dev/sweet_gpu.c
+index 8b76088..037974a 100644
+--- a/bsd/dev/sweet_gpu.c
++++ b/bsd/dev/sweet_gpu.c
+@@ -2063,6 +2063,16 @@ sweet_gpu_cmd(const char *c, char *out, size_t n)
+ 		sweet_ps(out, n);
+ 		return;
+ 	}
++	if (strncmp(c, "gpu sample ", 11) == 0) {
++		extern void sweet_sample(const char *want, char *out, size_t n);        /* sweet_ps.c */
++		sweet_sample(c + 11, out, n);
++		return;
++	}
++	if (strcmp(c, "gpu fps") == 0) {
++		extern void sweet_fb_fps(char *out, size_t n);          /* SweetFramebuffer.cpp */
++		sweet_fb_fps(out, n);
++		return;
++	}
+ 	if (strncmp(c, "gpu path ", 9) == 0) {
+ 		screen_path(c + 9, out, n);
+ 		return;
+diff --git a/bsd/dev/sweet_ps.c b/bsd/dev/sweet_ps.c
+index 1eabfb1..b57b971 100644
+--- a/bsd/dev/sweet_ps.c
++++ b/bsd/dev/sweet_ps.c
+@@ -64,4 +64,31 @@ sweet_ps(char *out, size_t n)
+ 	proc_iterate(PROC_ALLPROCLIST, sweet_ps_one, &found, NULL, NULL);
+ 	snprintf(out, n, "ps: %d processes, %u pages free, %u atomics done by hand", found, vm_page_free_count, sweet_lse_traps);
+ }
++
++/* "gpu sample NAME": where each thread of a program is, its CPU time and state, to the log ("SMP" lines) */
++extern void sweet_sample_task(const char *name, int pid, task_t task);  /* osfmk/kern/exception.c */
++extern void sweet_sample(const char *want, char *out, size_t n);
++struct sample { const char *want; int found; };
++
++static int
++sample_one(proc_t p, void *arg)
++{
++	struct sample *w = arg;
++	char name[32];
++	proc_name(proc_pid(p), name, sizeof(name));
++	task_t task = proc_task(p);
++	if (strcmp(name, w->want) == 0 && task != TASK_NULL) {
++		sweet_sample_task(name, proc_pid(p), task);
++		w->found++;
++	}
++	return PROC_RETURNED;
++}
++
++void
++sweet_sample(const char *want, char *out, size_t n)
++{
++	struct sample w = { want, 0 };
++	proc_iterate(PROC_ALLPROCLIST, sample_one, &w, NULL, NULL);
++	snprintf(out, n, "sample: %d of %s", w.found, want);
++}
+ #endif /* ARM64_BOARD_CONFIG_SWEET */
+diff --git a/iokit/Kernel/arm/SweetFramebuffer.cpp b/iokit/Kernel/arm/SweetFramebuffer.cpp
+index f00ab7f..4fc3294 100644
+--- a/iokit/Kernel/arm/SweetFramebuffer.cpp
++++ b/iokit/Kernel/arm/SweetFramebuffer.cpp
+@@ -780,6 +780,43 @@ AppleCLCD::vsyncFired(OSObject *owner, IOTimerEventSource *sender)
+ 	sender->setTimeoutUS(next);
+ }
+ 
++/*
++ * 0407: "gpu fps": since the last time asked, how many refreshes of the panel each frame stayed (1, 2, 3, 4, 5 and more;
++ * 30 and more is a pause, not a slow frame) and how long the window server waited in a swap for the frame before.
++ */
++static struct { uint32_t shown, gap[5], pauses, last, swaps, waits; uint64_t waited; } fps;
++
++static void
++fps_shown(void)
++{
++	uint32_t f = 0, since;
++	if (sweet_panel_clock(&f, &since) == 0) {
++		return;
++	}
++	uint32_t d = f - fps.last;
++	fps.last = f;
++	fps.shown++;
++	if (d >= 30) {
++		fps.pauses++;
++	} else if (d > 0) {
++		fps.gap[d > 5 ? 4 : d - 1]++;
++	}
++}
++
++extern "C" void sweet_fb_fps(char *out, size_t n);
++void
++sweet_fb_fps(char *out, size_t n)
++{
++	uint64_t ns;
++	absolutetime_to_nanoseconds(fps.waited, &ns);
++	snprintf(out, n, "fps: %u swaps, %u shown; refreshes a frame stayed: 1 %u, 2 %u, 3 %u, 4 %u, 5+ %u; %u pauses; %u waits, %llu us each",
++	    fps.swaps, fps.shown, fps.gap[0], fps.gap[1], fps.gap[2], fps.gap[3], fps.gap[4], fps.pauses, fps.waits,
++	    fps.waits ? ns / 1000 / fps.waits : 0);
++	uint32_t last = fps.last;
++	bzero(&fps, sizeof(fps));
++	fps.last = last;
++}
++
+ /* the latest frame, if there is one that has not been shown: true when the GPU copied it. On the work loop. */
+ bool
+ AppleCLCD::showPending(void)
+@@ -803,6 +840,7 @@ AppleCLCD::showPending(void)
+ 	if (rec == NULL) {
+ 		return false;
+ 	}
++	fps_shown();
+ 	const bool by_gpu = present(rec);
+ 	sweet_fb_paced = by_gpu;
+ 	IOFreeData(rec, SWEET_FB_SWAP_REC_SIZE);
+@@ -879,12 +917,15 @@ AppleCLCD::swap(const uint8_t *rec)
+ 	 */
+ 	if (sweet_fb_paced && fDirty && !fPowerOff) {
+ 		AbsoluteTime until;
++		uint64_t from = mach_absolute_time();
+ 		clock_interval_to_deadline(100, kMillisecondScale, &until);
+ 		while (fDirty && !fPowerOff) {
+ 			if (IOLockSleepDeadline(fLock, &fDirty, until, THREAD_UNINT) == THREAD_TIMED_OUT) {
+ 				break;
+ 			}
+ 		}
++		fps.waits++;
++		fps.waited += mach_absolute_time() - from;
+ 	}
+ 	memcpy(fPending, rec, SWEET_FB_SWAP_REC_SIZE);
+ 	fDirty = true;
+@@ -896,6 +937,7 @@ AppleCLCD::swap(const uint8_t *rec)
+ 	if (sweet_fb_paced && fShow != NULL && sweet_flip_free()) {
+ 		fShow->setTimeoutUS(1);
+ 	}
++	fps.swaps++;
+ 	if ((++sweet_fb_swap_count % 1000) == 0) {
+ 		IOLog("SWEET FB: %llu swaps\n", sweet_fb_swap_count);
+ 	}
+diff --git a/osfmk/kern/exception.c b/osfmk/kern/exception.c
+index 00ed322..f61fbbb 100644
+--- a/osfmk/kern/exception.c
++++ b/osfmk/kern/exception.c
+@@ -894,6 +894,69 @@ sweet_crash_log(const char *name, int pid, int sig, uint64_t code, uint64_t subc
+ 	}
+ }
+ 
++/*
++ * SWEET process sampler ("gpu sample NAME", bsd/dev/sweet_ps.c): user pc/lr/sp and a frame
++ * pointer backtrace of every thread of a task, from the saved user state.
++ */
++void sweet_sample_task(const char *name, int pid, task_t task);
++extern void bsd_getthreadname(void *uth, char *buffer);
++
++void
++sweet_sample_task(const char *name, int pid, task_t task)
++{
++	vm_map_t map = get_task_map(task);
++	uint64_t slide = 0;
++	int tn = 0;
++	thread_t thread;
++	vm_shared_region_t sr = vm_shared_region_get(task);
++
++	if (sr != NULL) {
++		slide = sr->sr_slide;
++		vm_shared_region_deallocate(sr);
++	}
++	printf("SMP %s[%d] slide 0x%llx mh 0x%llx\n", name, pid, slide, task->mach_header_vm_address);
++
++	task_lock(task);
++	queue_iterate(&task->threads, thread, thread_t, task_threads) {
++		arm_saved_state_t *ss = find_user_regs(thread);
++		char line[400];
++		int n;
++		uint64_t fp;
++
++		if (ss == NULL || !is_saved_state64(ss)) {
++			continue;
++		}
++		fp = get_saved_state_fp(ss);
++		n = snprintf(line, sizeof(line), "SMP %s t%d pc 0x%llx lr 0x%llx sp 0x%llx bt", name, tn++,
++		    get_saved_state_pc(ss), get_saved_state_lr(ss), get_saved_state_sp(ss));
++		for (int i = 0; i < 64 && fp != 0 && (fp & 7) == 0; i++) {
++			uint64_t frame[2];
++			if (n >= (int)sizeof(line) - 20) {      /* 0354: deep ones take several lines */
++				printf("%s\n", line);
++				n = snprintf(line, sizeof(line), "SMP %s t%d more", name, tn - 1);
++			}
++			if (vm_map_read_user(map, fp, frame, sizeof(frame)) != KERN_SUCCESS) {
++				break;
++			}
++			n += snprintf(line + n, sizeof(line) - n, " 0x%llx", frame[1]);
++			if (frame[0] <= fp) {
++				break;
++			}
++			fp = frame[0];
++		}
++		printf("%s\n", line);
++		time_value_t user = { 0, 0 }, sys = { 0, 0 };   /* 0354: what it has used so far, and its name */
++		char tname[64] = { 0 };                         /* MAXTHREADNAMESIZE */
++		thread_read_times(thread, &user, &sys, NULL);
++		if (get_bsdthread_info(thread) != NULL) {
++			bsd_getthreadname(get_bsdthread_info(thread), tname);
++		}
++		printf("SMP %s t%d id %llu cpu user %d ms kernel %d ms state 0x%x %s\n", name, tn - 1, thread->thread_id,
++		    user.seconds * 1000 + user.microseconds / 1000, sys.seconds * 1000 + sys.microseconds / 1000, thread->state, tname);
++	}
++	task_unlock(task);
++}
++
+ #endif /* ARM64_BOARD_CONFIG_SWEET */
+ 
+ kern_return_t
