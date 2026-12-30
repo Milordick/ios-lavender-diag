@@ -135,6 +135,9 @@ def gpu_speed_node():
         ('core-mhz', u32(200, 600)),
         ('memory-khz', u32(1000000, 1804000)),
         ('mem-acc', u32(0x1fcf004, 0, 0)),
+        ('boost-mhz', u32(750)),            # 0413: Android's top step, at the CX level TURBO
+        ('boost-celsius', u32(85, 75)),     # Android: 95
+        ('boost-sensor', u32(8)),           # Android's name for it: gpu
     ])
 
 

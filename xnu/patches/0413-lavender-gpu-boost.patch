@@ -1,0 +1,197 @@
+From: x <x@x>
+Subject: [PATCH] lavender-0413: the GPU at 750 MHz from its own PLL, with a heat limit
+
+diff --git a/bsd/dev/sweet_board.c b/bsd/dev/sweet_board.c
+index a674494..02970ee 100755
+--- a/bsd/dev/sweet_board.c
++++ b/bsd/dev/sweet_board.c
+@@ -706,6 +706,19 @@ chip_temp(uint32_t which, int *one)
+ 	return hot;
+ }
+ 
++/* one of the 14, tenths of a degree; -1000: does not answer (0413, for the GPU) */
++int sweet_temp(uint32_t which);
++int
++sweet_temp(uint32_t which)
++{
++	int t;
++	if (tsens == 0) {
++		tsens = ml_io_map(0x10ae000, 0x1000);
++	}
++	(void)chip_temp(which, &t);
++	return t;
++}
++
+ static uint32_t
+ rail_mv(uint32_t sid, uint32_t conv)
+ {
+@@ -785,7 +798,9 @@ gold_boost(__unused void *arg, __unused wait_result_t w)
+ 	uint32_t mhz[2], rail[3], mv[2], hot[4], sensor, charge, st;
+ 	int chip;
+ 	vm_offset_t ch[2] = {}, apcs = ml_io_map(0x179d0000, 0x1000);
+-	tsens = ml_io_map(0x10ae000, 0x1000);
++	if (tsens == 0) {
++		tsens = ml_io_map(0x10ae000, 0x1000);
++	}
+ 	if (SecureDTLookupEntry(NULL, "/cpu-boost", &e) != kSuccess || !boost_words(e, "mhz", mhz, 2) || !boost_words(e, "rail", rail, 3) ||
+ 	    !boost_words(e, "millivolts", mv, 2) || !boost_words(e, "celsius", hot, 4) || !boost_words(e, "sensor", &sensor, 1) || !boost_words(e, "battery", &charge, 1) || !apcs || !tsens) {
+ 		return;
+diff --git a/bsd/dev/sweet_gpu.c b/bsd/dev/sweet_gpu.c
+index 206b183..bf33c53 100644
+--- a/bsd/dev/sweet_gpu.c
++++ b/bsd/dev/sweet_gpu.c
+@@ -870,6 +870,70 @@ speed_use(void)
+ 	}
+ }
+ 
++/*
++ * 0413: above 600 MHz the core runs from the GPU's own PLL 0 (gpucc-sdm660: 1000 to 2000 MHz, halved by the RCG). The core
++ * has no supply of its own: Android's is a stub, its voltage is CX's level (384 = TURBO for 700 and 750 MHz), which the
++ * core gets through a switch (PWRSWITCH_STATUS bit 1). /gpu-speed: "boost-mhz", "boost-celsius" {back to 600, up again},
++ * "boost-sensor".
++ */
++extern int lavender_pmic_read(uint32_t sid, uint32_t addr, uint8_t *out);
++static uint32_t boost_mhz, boost_hot[2], boost_sensor, boost_downs;
++static volatile int boost_on, boost_now;
++#define GPUCC_SWITCH_STATUS     0x9028
++extern int sweet_temp(uint32_t which);          /* sweet_board.c */
++
++/* not while the core runs from it. The alpha part is 40 bits of a crystal period */
++static int
++gpu_pll_on(uint32_t mhz)
++{
++	uint32_t khz = mhz * 2000, l = khz / 19200;
++	uint64_t a = ((uint64_t)(khz % 19200) << 40) / 19200;
++	int i;
++	wr(gpucc, 0x00, rd(gpucc, 0x00) & ~1u);                 /* MODE: output off, then all of it */
++	IODelay(1);
++	wr(gpucc, 0x00, rd(gpucc, 0x00) & ~7u);
++	wr(gpucc, 0x04, l);
++	wr(gpucc, 0x08, (uint32_t)a);
++	wr(gpucc, 0x0c, (uint32_t)(a >> 32));
++	wr(gpucc, 0x18, 0x4001055b);                            /* CONFIG_CTL */
++	wr(gpucc, 0x10, (rd(gpucc, 0x10) & ~((3u << 20) | (0xfu << 8))) | (1u << 24) | 1);  /* USER_CTL: fastest oscillator, alpha, main output */
++	wr(gpucc, 0x00, rd(gpucc, 0x00) | 2);                   /* BYPASSNL */
++	__asm__ volatile ("dsb sy" ::: "memory");
++	IODelay(10);
++	wr(gpucc, 0x00, rd(gpucc, 0x00) | 4);                   /* RESET_N */
++	for (i = 0; i < 200 && !(rd(gpucc, 0x00) >> 31); i++) {
++		IODelay(1);
++	}
++	if (!(rd(gpucc, 0x00) >> 31)) {
++		printf("SWEET GPU: PLL 0 does not lock: mode %08x l %x\n", rd(gpucc, 0x00), l);
++		wr(gpucc, 0x00, rd(gpucc, 0x00) & ~7u);
++		return -1;
++	}
++	wr(gpucc, 0x00, rd(gpucc, 0x00) | 1);
++	__asm__ volatile ("dsb sy" ::: "memory");
++	IODelay(2);
++	return 0;
++}
++
++/* the level asked for, the switch closed */
++static int
++gpu_boost_ready(void)
++{
++	static const uint32_t turbo[4] = { 0x6e657773u, 1, 0x6c766c76u, 384 };  /* "swen" 1, "vlvl" 384 */
++	static int ready;
++	uint8_t lo = 0, hi = 0;
++	if (ready == 0) {
++		uint32_t sw = rd(gpucc, GPUCC_SWITCH_STATUS);
++		int e = lavender_rpm_req("vdd_cx for the GPU", 0x78637772u, 0, turbo, 2);       /* "rwcx" 0 */
++		IODelay(500);
++		(void)lavender_pmic_read(3, 0x1a40, &lo);
++		(void)lavender_pmic_read(3, 0x1a41, &hi);
++		printf("SWEET GPU: boost: level %s, CX at %u mV, switch %08x\n", e ? "REFUSED" : "ok", hi << 8 | lo, sw);
++		ready = e == 0 && (sw & 2) ? 1 : -1;
++	}
++	return ready > 0;
++}
++
+ static void
+ gpu_clock(uint32_t mhz, char *out, size_t n)
+ {
+@@ -882,6 +946,17 @@ gpu_clock(uint32_t mhz, char *out, size_t n)
+ 		cfg = (5u << 8) | (2 * 2 - 1);
+ 	} else if ((mhz == 400 || mhz == 600) && speed_acc_reg != NULL) {
+ 		cfg = (5u << 8) | (mhz == 400 ? 2 : 1);
++	} else if (mhz > 600 && mhz == boost_mhz && speed_acc_reg != NULL) {
++		if (((rd(gpucc, GPUCC_GFX3D_CMD + 4) >> 8) & 7) == 1 && gpu_mhz == mhz) {
++			snprintf(out, n, "clock %u MHz already", mhz);
++			return;
++		}
++		if (((rd(gpucc, GPUCC_GFX3D_CMD + 4) >> 8) & 7) == 1 || gpu_pll_on(mhz)) {
++			snprintf(out, n, "clock: PLL 0 in use or not locked");
++			boost_on = 0;
++			return;
++		}
++		cfg = (1u << 8) | (2 * 2 - 1);
+ 	} else {
+ 		snprintf(out, n, "clock: 19, 200, 300, with /gpu-speed also 400, 600");
+ 		return;
+@@ -902,6 +977,11 @@ gpu_clock(uint32_t mhz, char *out, size_t n)
+ 	if (mhz <= 370 && before > 370 && i < 500) {
+ 		(void)speed_acc_set(mhz);
+ 	}
++	if (before > 600 && mhz <= 600 && i < 500) {
++		wr(gpucc, 0x00, rd(gpucc, 0x00) & ~1u);         /* nothing runs from PLL 0 now */
++		IODelay(1);
++		wr(gpucc, 0x00, rd(gpucc, 0x00) & ~7u);
++	}
+ 	snprintf(out, n, "clock %u MHz: rcg cmd 0x%08x cfg 0x%08x%s, gcc 0x5200c 0x%08x, gfx3d cbcr 0x%08x",
+ 	    mhz, rd(gpucc, GPUCC_GFX3D_CMD), rd(gpucc, GPUCC_GFX3D_CMD + 4), i == 500 ? " (UPDATE STUCK)" : "",
+ 	    rd(gcc, 0x5200c), rd(gpucc, GPUCC_GFX3D_CBCR));
+@@ -2106,13 +2186,28 @@ speed_thread(void *arg __unused, wait_result_t wr __unused)
+ 		uint64_t idle;
+ 		absolutetime_to_nanoseconds(mach_absolute_time() - speed_used, &idle);
+ 		int want = speed_on && !gpu_hung && speed_used != 0 && idle < 500 * NSEC_PER_MSEC;
++		int up = 0;
++		if (want && boost_on && gpu_boost_ready()) {
++			int c = sweet_temp(boost_sensor);
++			up = c != -1000 && c < (int)boost_hot[boost_now ? 0 : 1] * 10;
++			boost_downs += boost_now && !up && speed_high;
++		}
++		if (want == speed_high && want && up != boost_now) {
++			lck_mtx_lock(&sweet_gpu_mtx);
++			if (!gpu_off) {
++				gpu_clock(up ? boost_mhz : speed_core[1], t, sizeof(t));
++				boost_now = up;
++			}
++			lck_mtx_unlock(&sweet_gpu_mtx);
++		}
+ 		if (want != speed_high) {
+ 			if (want && speed_mem[1]) {
+ 				(void)speed_memory(speed_mem[1]);
+ 			}
+ 			lck_mtx_lock(&sweet_gpu_mtx);
+ 			if (!gpu_off && speed_core[want]) {
+-				gpu_clock(speed_core[want], t, sizeof(t));
++				gpu_clock(want && up ? boost_mhz : speed_core[want], t, sizeof(t));
++				boost_now = want && up;
+ 			}
+ 			speed_high = want;
+ 			lck_mtx_unlock(&sweet_gpu_mtx);
+@@ -2137,6 +2232,10 @@ speed_start(void)
+ 	speed_words(e, "core-mhz", speed_core, 2);
+ 	speed_words(e, "memory-khz", speed_mem, 2);
+ 	speed_words(e, "mem-acc", speed_acc, 3);
++	speed_words(e, "boost-mhz", &boost_mhz, 1);
++	speed_words(e, "boost-celsius", boost_hot, 2);
++	speed_words(e, "boost-sensor", &boost_sensor, 1);
++	boost_on = boost_mhz > 600 && boost_mhz <= 750 && boost_hot[0] != 0;
+ 	if (speed_acc[0] != 0) {
+ 		vm_offset_t m = ml_io_map(speed_acc[0] & ~0xfffu, 0x1000);
+ 		if (m != 0) {
+@@ -2381,6 +2480,12 @@ gpu_cmd_locked(const char *c, char *out, size_t n)
+ 		}
+ 	} else if (g.powered && !gpu_off && strncmp(c, "gpu clock ", 10) == 0) {
+ 		gpu_clock(gpu_number(c + 10), out, n);
++	} else if (strncmp(c, "gpu boost", 9) == 0) {           /* 0, 1 or nothing: how it is */
++		if (c[9] == ' ') {
++			boost_on = c[10] == '1' && boost_mhz > 600;
++		}
++		snprintf(out, n, "boost: %s, core %u MHz, %d C, slowed down %u times; pll %08x rcg %08x", boost_on ? "on" : "off", gpu_mhz,
++		    sweet_temp(boost_sensor) / 10, boost_downs, rd(gpucc, 0x00), rd(gpucc, GPUCC_GFX3D_CMD + 4));
+ 	} else if (strncmp(c, "gpu speed ", 10) == 0) {        /* 1 by itself, 0 by hand */
+ 		speed_on = c[10] == '1';
+ 		snprintf(out, n, "speed: %s, now %u MHz", speed_on ? "by itself" : "by hand", gpu_mhz);
