@@ -1,0 +1,52 @@
+From: x <x@x>
+Subject: [PATCH] lavender-0412: logms=1 writes the time into the persistent log
+
+diff --git a/pexpert/arm/pe_serial.c b/pexpert/arm/pe_serial.c
+index 33e4bba..825ee8d 100644
+--- a/pexpert/arm/pe_serial.c
++++ b/pexpert/arm/pe_serial.c
+@@ -781,7 +781,7 @@ static uint32_t pstore_cap;
+ static _Atomic uint64_t pstore_total;
+ 
+ static void
+-pstore_text(const char *c, uint32_t size)
++pstore_put(const char *c, uint32_t size)
+ {
+ 	volatile struct sweet_pstore_buf *b = pstore_buf;
+ 	uint64_t t;
+@@ -801,6 +801,35 @@ pstore_text(const char *c, uint32_t size)
+ 	} while (t != os_atomic_load(&pstore_total, relaxed));
+ }
+ 
++/* boot-arg logms=1: each line begins with the time since the chip was switched on, in ms */
++static int pstore_ms = -1;
++static void
++pstore_text(const char *c, uint32_t size)
++{
++	uint32_t from = 0;
++	if (pstore_ms < 0 && pstore_buf != NULL) {
++		int on = 0;
++		(void)PE_parse_boot_argn("logms", &on, sizeof(on));
++		pstore_ms = on != 0;
++	}
++	for (uint32_t i = 0; pstore_ms > 0 && i < size; i++) {
++		if (c[i] != '\n') {
++			continue;
++		}
++		char t[12];
++		uint32_t k = sizeof(t), ms = (uint32_t)(__builtin_arm_rsr64("CNTVCT_EL0") * 5 / 96000);      /* 19.2 MHz */
++		t[--k] = ' ';
++		do {
++			t[--k] = (char)('0' + ms % 10);
++			ms /= 10;
++		} while (ms != 0 && k > 0);
++		pstore_put(c + from, i + 1 - from);
++		pstore_put(t + k, (uint32_t)sizeof(t) - k);
++		from = i + 1;
++	}
++	pstore_put(c + from, size - from);
++}
++
+ static void
+ pstore_putc(uint8_t c)
+ {
