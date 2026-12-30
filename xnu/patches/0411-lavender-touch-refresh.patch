@@ -1,0 +1,194 @@
+From: x <x@x>
+Subject: [PATCH] lavender-0411: moves of a finger go to the programs once a refresh
+
+diff --git a/bsd/dev/sweet_gpu.c b/bsd/dev/sweet_gpu.c
+index 206b183..5b81651 100644
+--- a/bsd/dev/sweet_gpu.c
++++ b/bsd/dev/sweet_gpu.c
+@@ -2068,6 +2068,15 @@ sweet_gpu_cmd(const char *c, char *out, size_t n)
+ 		sweet_sample(c + 11, out, n);
+ 		return;
+ 	}
++	if (strncmp(c, "gpu touch ", 10) == 0) {
++		extern uint32_t sweet_fb_touch_us;                      /* SweetFramebuffer.cpp */
++		uint32_t us = 0;
++		if (parse_u(c + 10, &us, 10) != NULL && us <= 15000) {
++			sweet_fb_touch_us = us;
++		}
++		snprintf(out, n, "touch: %u us after the refresh", sweet_fb_touch_us);
++		return;
++	}
+ 	if (strcmp(c, "gpu cpu") == 0) {
+ 		extern void sweet_cpu_state(char *out, size_t n);       /* sweet_board.c */
+ 		sweet_cpu_state(out, n);
+diff --git a/iokit/Kernel/arm/SweetFramebuffer.cpp b/iokit/Kernel/arm/SweetFramebuffer.cpp
+index 4fc3294..47d4559 100644
+--- a/iokit/Kernel/arm/SweetFramebuffer.cpp
++++ b/iokit/Kernel/arm/SweetFramebuffer.cpp
+@@ -196,10 +196,11 @@ class AppleCLCD : public IOMobileFramebuffer {
+ 	OSDeclareDefaultStructors(AppleCLCD);
+ 
+ 	IOWorkLoop         *fWorkLoop;
+-	IOTimerEventSource *fVsync, *fShow;
++	IOTimerEventSource *fVsync, *fShow, *fTouch;
+ 	uint64_t            fVsyncCount;
+ 
+ 	static void vsyncFired(OSObject *owner, IOTimerEventSource *sender);
++	static void touchFired(OSObject *owner, IOTimerEventSource *sender);
+ 	static void showFired(OSObject *owner, IOTimerEventSource *sender);
+ 	bool showPending(void);
+ 
+@@ -507,6 +508,10 @@ AppleCLCD::start(IOService *provider)
+ 		IOLog("SWEET FB: no vsync timer\n");
+ 		return false;
+ 	}
++	fTouch = IOTimerEventSource::timerEventSource(this, &AppleCLCD::touchFired);
++	if (fTouch != NULL && fWorkLoop->addEventSource(fTouch) != kIOReturnSuccess) {
++		OSSafeReleaseNULL(fTouch);
++	}
+ 	fShow = IOTimerEventSource::timerEventSource(this, &AppleCLCD::showFired);
+ 	if (fShow != NULL && fWorkLoop->addEventSource(fShow) != kIOReturnSuccess) {
+ 		OSSafeReleaseNULL(fShow);
+@@ -683,6 +688,16 @@ AppleCLCD::start(IOService *provider)
+ 	return true;
+ }
+ 
++/* 0411: moves of a finger go to the programs once a refresh, this long after it began; 0: as they come. "gpu touch US" */
++extern "C" uint32_t sweet_fb_touch_us;
++uint32_t sweet_fb_touch_us = 1000;
++extern "C" bool sweet_hid_touch_tick(bool deliver);    /* SweetHID.cpp */
++void
++AppleCLCD::touchFired(__unused OSObject *owner, __unused IOTimerEventSource *sender)
++{
++	(void)sweet_hid_touch_tick(true);
++}
++
+ void
+ AppleCLCD::vsyncFired(OSObject *owner, IOTimerEventSource *sender)
+ {
+@@ -707,6 +722,9 @@ AppleCLCD::vsyncFired(OSObject *owner, IOTimerEventSource *sender)
+ 		    (IOMobileFramebufferUserClient *)fb->fClients->getObject(i);
+ 		client->notify(SWEET_FB_NOTIFY_VSYNC, values, 6);
+ 	}
++	if (fb->fTouch != NULL && sweet_hid_touch_tick(false)) {
++		fb->fTouch->setTimeoutUS(sweet_fb_touch_us > since + 1 ? sweet_fb_touch_us - since : 1);
++	}
+ 	if (fb->fPowerOff) {
+ 		/*
+ 		 * topaz: fade in cached memory and flip whole frames to the MDP.
+diff --git a/iokit/Kernel/arm/hid/SweetHID.cpp b/iokit/Kernel/arm/hid/SweetHID.cpp
+index 9b3f4ee..2a630bb 100644
+--- a/iokit/Kernel/arm/hid/SweetHID.cpp
++++ b/iokit/Kernel/arm/hid/SweetHID.cpp
+@@ -358,11 +358,16 @@ public:
+ 	virtual bool start(IOService *provider) APPLE_KEXT_OVERRIDE;
+ 	void touch(int finger, bool down, int x, int y);
+ 	void touchFrame(int finger, bool down, int x, int y);   /* 0282 */
++	bool tick(bool deliver);                                /* 0411 */
+ protected:
+ 	virtual UInt32 getPrimaryUsagePage() APPLE_KEXT_OVERRIDE { return kHIDPage_Digitizer; }
+ 	virtual UInt32 getPrimaryUsage() APPLE_KEXT_OVERRIDE { return kHIDUsage_Dig_TouchScreen; }
+ 	virtual UInt32 getProductID() APPLE_KEXT_OVERRIDE { return 2; }
+ private:
++	void send(int finger, bool down, int x, int y, uint64_t now);
++	IOLock *fWaitLock;
++	uint64_t fTick;                 /* the last refresh */
++	struct { bool is; int x, y; uint64_t t; } fWait[SWEET_TOUCH_FINGERS];
+ 	IOLock *fLock;
+ 	int fLogicalW, fLogicalH, fOffX, fOffY;
+ 	bool fDown[SWEET_TOUCH_FINGERS];
+@@ -406,6 +411,7 @@ SweetHIDButtons::key(UInt32 usage, bool down, UInt32 page)
+ bool
+ SweetHIDTouch::start(IOService *provider)
+ {
++	fWaitLock = IOLockAlloc();
+ 	fLock = IOLockAlloc();
+ 	if (!fLock || !IOHIDEventService::start(provider)) {
+ 		return false;
+@@ -435,6 +441,69 @@ SweetHIDTouch::touch(int finger, bool down, int x, int y)
+ 	touchFrame(finger, down, x + fOffX, y + fOffY);
+ }
+ 
++/*
++ * 0411: the panel reports about 100 times a second, out of step with its 60
++ * refreshes: programs got one or two new positions a frame, at any moment of
++ * it. A finger that moves waits here for the refresh (SweetFramebuffer.cpp,
++ * sweet_fb_touch_us after it); landing and lifting go at once, after what
++ * waits. Without refreshes (display off) nothing waits.
++ */
++extern "C" uint32_t sweet_fb_touch_us;
++void
++SweetHIDTouch::touchFrame(int finger, bool down, int x, int y)
++{
++	uint64_t now = mach_absolute_time(), ns;
++	if (finger < 0 || finger >= SWEET_TOUCH_FINGERS) {
++		return;
++	}
++	IOLockLock(fWaitLock);
++	absolutetime_to_nanoseconds(now - fTick, &ns);
++	if (sweet_fb_touch_us != 0 && down && fDown[finger] && ns < 40000000) {
++		fWait[finger].is = true;
++		fWait[finger].x = x;
++		fWait[finger].y = y;
++		fWait[finger].t = now;
++	} else {
++		if (fWait[finger].is) {
++			fWait[finger].is = false;
++			if (!down) {
++				send(finger, true, fWait[finger].x, fWait[finger].y, fWait[finger].t);
++			}
++		}
++		send(finger, down, x, y, now);
++	}
++	IOLockUnlock(fWaitLock);
++}
++
++/* at a refresh, or when what waits is due; says whether a finger is on the glass */
++bool
++SweetHIDTouch::tick(bool deliver)
++{
++	bool on = false;
++	if (!deliver) {
++		fTick = mach_absolute_time();
++		for (int i = 0; i < SWEET_TOUCH_FINGERS; i++) {
++			on |= fDown[i];
++		}
++		return on;
++	}
++	IOLockLock(fWaitLock);
++	for (int i = 0; i < SWEET_TOUCH_FINGERS; i++) {
++		if (fWait[i].is) {
++			fWait[i].is = false;
++			send(i, true, fWait[i].x, fWait[i].y, fWait[i].t);
++		}
++	}
++	IOLockUnlock(fWaitLock);
++	return true;
++}
++
++extern "C" bool
++sweet_hid_touch_tick(bool deliver)
++{
++	return gSweetTouch && gSweetTouch->tick(deliver);
++}
++
+ /*
+  * 0282: X,Y in pixels of the presented display itself, all of it. 0281's
+  * scaled screen went through touch(), whose clamp left the frame's outer 20
+@@ -442,15 +511,11 @@ SweetHIDTouch::touch(int finger, bool down, int x, int y)
+  * still at one point for its first 18 rows.
+  */
+ void
+-SweetHIDTouch::touchFrame(int finger, bool down, int x, int y)
++SweetHIDTouch::send(int finger, bool down, int x, int y, uint64_t now)
+ {
+-	uint64_t now = mach_absolute_time();
+ 	IOHIDEvent *collection;
+ 	bool any = false;
+ 
+-	if (finger < 0 || finger >= SWEET_TOUCH_FINGERS) {
+-		return;
+-	}
+ 	x = x < 0 ? 0 : (x > fLogicalW - 1 ? fLogicalW - 1 : x);
+ 	y = y < 0 ? 0 : (y > fLogicalH - 1 ? fLogicalH - 1 : y);
+ 	IOLockLock(fLock);
