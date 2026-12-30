@@ -1,0 +1,103 @@
+From: x <x@x>
+Subject: [PATCH] lavender-0416: the buses between the card and the memory get a clock
+
+diff --git a/bsd/dev/sweet_sdhc.c b/bsd/dev/sweet_sdhc.c
+--- a/bsd/dev/sweet_sdhc.c
++++ b/bsd/dev/sweet_sdhc.c
+@@ -190,6 +190,7 @@
+ 	bool found;
+ 	uint32_t spi;
+ 	uint32_t vdd[4], io[5];                 /* RPM type, id, mA, uV (io: normal, low) */
++	uint32_t bus[2][3];                     /* 0416: RPM type, id, kHz of the buses between the host and the memory */
+ } sd_tree;
+ 
+ static LCK_GRP_DECLARE(sweet_sdhc_grp, "sweet_sdhc");
+@@ -464,6 +465,22 @@
+ 	}
+ }
+ 
++/*
++ * 0416: what this driver wants of a bus clock, 0: nothing. The modem's driver keeps one of them on with a vote of 1 kHz:
++ * a vote of ours counts once, so it has to ask here first.
++ */
++uint32_t sweet_sd_bus_khz(uint32_t type, uint32_t id);
++uint32_t
++sweet_sd_bus_khz(uint32_t type, uint32_t id)
++{
++	for (uint32_t i = 0; i < 2; i++) {
++		if (sd_tree.bus[i][0] == type && sd_tree.bus[i][1] == id) {
++			return sd_tree.bus[i][2];
++		}
++	}
++	return 0;
++}
++
+ static int
+ sdhc_read(uint64_t lba, uint32_t blocks, uint8_t *buf)
+ {
+@@ -560,6 +577,7 @@
+ 	if (SecureDTLookupEntry(NULL, "/sd-card", &e) == kSuccess) {
+ 		sd_tree.found = tree_words(e, "vdd", sd_tree.vdd, 4) && tree_words(e, "vdd-io", sd_tree.io, 5);
+ 		(void)tree_words(e, "interrupt", &sd_tree.spi, 1);
++		(void)tree_words(e, "bus-clocks", sd_tree.bus[0], 6);
+ 	}
+ }
+ 
+@@ -1485,12 +1503,28 @@
+ 		error = sdhc_gpt_find(sdp.bounce, want, &first, &last);
+ 	}
+ 	if (!error) {
+-		/* the speed that is really there; and errors would show before the file system is mounted */
+-		t0 = mach_absolute_time();
+-		error = sdhc_read(first, MAX_BLOCKS, sdp.bounce) | sdhc_read(first + MAX_BLOCKS, MAX_BLOCKS, sdp.bounce);
+-		absolutetime_to_nanoseconds(mach_absolute_time() - t0, &ns);
+-		printf("SWEET SDHC: SD read %llu KB/s, %s, %u retries (%d)\n", ns ? (uint64_t)MAX_BLOCKS * NSEC_PER_SEC / ns : 0,
+-		    sd_host.irq ? "interrupt" : "polled", sd_retries, error);
++		/*
++		 * The speed that is really there; and errors would show before the file system is mounted. First as the buses are,
++		 * then with each of their clocks up: at the lowest one the card gave 28 MB/s of its 80.
++		 */
++		for (uint32_t i = 0; i < 3 && !error; i++) {
++			if (i > 0) {
++				if (sd_tree.bus[i - 1][2] == 0) {
++					break;
++				}
++				const uint32_t kv[2] = { 0x007a484bu, sd_tree.bus[i - 1][2] };          /* "KHz" */
++				int e = lavender_rpm_req("sd bus", sd_tree.bus[i - 1][0], sd_tree.bus[i - 1][1], kv, 1);
++				printf("SWEET SDHC: bus %x %u at %u kHz: %s\n", sd_tree.bus[i - 1][0], sd_tree.bus[i - 1][1], kv[1], e ? "REFUSED" : "ok");
++				spin_ms(1);
++			}
++			t0 = mach_absolute_time();
++			for (uint32_t k = 0; k < 4 && !error; k++) {
++				error = sdhc_read(first + (i * 4 + k) * MAX_BLOCKS, MAX_BLOCKS, sdp.bounce);
++			}
++			absolutetime_to_nanoseconds(mach_absolute_time() - t0, &ns);
++			printf("SWEET SDHC: SD read %llu KB/s, %s, %u retries (%d)\n", ns ? (uint64_t)MAX_BLOCKS * 2 * NSEC_PER_SEC / ns : 0,
++			    sd_host.irq ? "interrupt" : "polled", sd_retries, error);
++		}
+ 	}
+ 	sh = &emmc_host;
+ 	lck_mtx_unlock(&sweet_sdhc_lock);
+
+diff --git a/iokit/Kernel/arm/TopazModem.cpp b/iokit/Kernel/arm/TopazModem.cpp
+--- a/iokit/Kernel/arm/TopazModem.cpp
++++ b/iokit/Kernel/arm/TopazModem.cpp
+@@ -3330,6 +3330,8 @@
+ 
+ extern "C" int lavender_rpm_req(const char *what, uint32_t type, uint32_t id, const uint32_t *kv, uint32_t nkv);
+ 
++extern "C" uint32_t sweet_sd_bus_khz(uint32_t type, uint32_t id);     /* sweet_sdhc.c */
++
+ /*
+  * The anoc2 SMMU (qcom,skip-init) is clocked by smmu_aggr2_noc_clk = rpmcc
+  * AGGR2_NOC_SMMU_CLK: a 1000 Hz voter on RPM "aggr" id 2, sent as key "KHz" 1
+@@ -3340,7 +3342,8 @@
+ {
+ 	static int voted;
+ 	if (voted == 0) {
+-		static const uint32_t khz[2] = { 0x007a484bu, 1 };          /* "KHz" 1 */
++		uint32_t card = sweet_sd_bus_khz(0x72676761u, 2);               /* 0416: the microSD's data goes the same way */
++		const uint32_t khz[2] = { 0x007a484bu, card ? card : 1 };       /* "KHz" 1 */
+ 		voted = lavender_rpm_req("anoc2 smmu aggr", 0x72676761u, 2, khz, 1) == 0 ? 1 : -1;
+ 		LOG("smmu: RPM aggre2_noc vote %s", voted > 0 ? "ok" : "FAILED");
+ 	}
