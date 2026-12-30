@@ -1,0 +1,329 @@
+From: x <x@x>
+Subject: [PATCH] lavender-0408: the fast cores above 1747 MHz: voltage, cache supply, clock, heat limit, from /cpu-boost in the device tree
+
+diff --git a/bsd/dev/sweet_board.c b/bsd/dev/sweet_board.c
+index 70681a5..fb9d406 100755
+--- a/bsd/dev/sweet_board.c
++++ b/bsd/dev/sweet_board.c
+@@ -152,8 +152,9 @@ lavender_pmic_read(unsigned sid, unsigned addr, uint8_t *out)
+ 		}
+ 		used++;
+ 	}
+-	c->addr = addr;
+-	int e = lk_read(c, &v);
++	struct lk_chan mine = *c;       /* several threads read from one part */
++	mine.addr = addr;
++	int e = lk_read(&mine, &v);
+ 	*out = (uint8_t)v;
+ 	return e;
+ }
+@@ -621,53 +622,262 @@ wdt_start(void)
+  * The bootloader leaves them at 600 MHz (GPLL0). goldmhz=1113|1401|1747: the cluster's idle PLL (0x17816000)
+  * is set up as clk-cpu-osm-660 does and the cores' source moves to it (RCG 0x17811050/54, 0x401 to 0x301).
+  * Their supply stands at 868 mV; the stock ceilings of these steps are 644, 708 and 788 mV, so the voltage
+- * is not touched. Higher steps would need more.
++ * is not touched.
++ *
++ * 0408: more, with the device tree's /cpu-boost, whose numbers are Android's for this chip (its fuses: 898 mV for 2150 MHz):
++ *   mhz        {without, with}: 19.2 MHz * L
++ *   rail       {PMIC slave, first and second converter (they work together)}
++ *   millivolts {where the cores' caches change over from the memories' supply to the cores' own (APM), final}
++ *   celsius    {back to the lower clock, up again}, of the hottest of the chip's sensors
++ *   battery    not below, percent
++ * Voltage first, then the clock. The voltage then stays: only the clock goes down when it is hot.
+  */
++#define W32(b, o, v) (*(volatile uint32_t *)((b) + (o)) = (v))
++#define R32(b, o) (*(volatile uint32_t *)((b) + (o)))
++#define WRITES_PA       0x8400000ul             /* the PMIC bus: channels to write, a page of 0x8000 each */
++#define OWNERS_PA       0x800a000ul
+ void sweet_gold_clock(void);
++void sweet_cpu_state(char *out, size_t n);
++static vm_offset_t gold_pll, gold_rcg, tsens;
++static volatile uint32_t gold_mhz = 600, gold_mv;
++static volatile int gold_temp = -1000;          /* tenths of a degree */
++
++/* the cores run from GPLL0 (600 MHz) while their PLL changes: about 0.1 ms */
++static int
++gold_set(uint32_t mhz)
++{
++	uint32_t lval = (mhz * 10 + 191) / 192;
++	uint64_t end;
++	if ((R32(gold_rcg, 0x54) & 0x700) != 0x400) {
++		W32(gold_rcg, 0x54, 0x401);
++		W32(gold_rcg, 0x50, R32(gold_rcg, 0x50) | 0x1);
++		end = deadline_ms(5);
++		while ((R32(gold_rcg, 0x50) & 0x1) && mach_absolute_time() < end) {
++		}
++		if (R32(gold_rcg, 0x50) & 0x1) {
++			return EBUSY;                   /* perhaps still on the PLL: not touched */
++		}
++		spin_us(2);
++		gold_mhz = 600;
++	}
++	W32(gold_pll, 0x0, 0x0);                /* off (nothing runs from it) */
++	W32(gold_pll, 0x4, lval);
++	W32(gold_pll, 0x10, 0x20004aa8);        /* CONFIG_CTL_LO */
++	__asm__ volatile ("dsb sy" ::: "memory");
++	W32(gold_pll, 0x0, 0x2);                /* BYPASSNL */
++	__asm__ volatile ("dsb sy" ::: "memory");
++	spin_us(10);
++	W32(gold_pll, 0x0, 0x6);                /* + RESET_N */
++	__asm__ volatile ("dsb sy" ::: "memory");
++	spin_us(75);
++	W32(gold_pll, 0x0, 0x7);                /* + OUTCTRL */
++	__asm__ volatile ("dsb sy" ::: "memory");
++	end = deadline_ms(5);
++	while (!(R32(gold_pll, 0x2c) & (1u << 16)) && mach_absolute_time() < end) {
++	}
++	if (!(R32(gold_pll, 0x2c) & (1u << 16))) {
++		printf("SWEET CPUCLK: PLL did not lock (0x%08x): staying at 600 MHz\n", R32(gold_pll, 0x2c));
++		return EIO;
++	}
++	W32(gold_rcg, 0x54, 0x301);             /* PLL_MAIN_SEL, div 1 */
++	W32(gold_rcg, 0x50, R32(gold_rcg, 0x50) | 0x3);
++	end = deadline_ms(5);
++	while ((R32(gold_rcg, 0x50) & 0x1) && mach_absolute_time() < end) {
++	}
++	gold_mhz = lval * 192 / 10;
++	return 0;
++}
++
++/* the hottest of the chip's 14 sensors, tenths of a degree; -1000: none answers */
++static int
++chip_temp(void)
++{
++	int hot = -1000;
++	for (uint32_t i = 0; i < 14; i++) {
++		uint32_t v = R32(tsens, 0xa0 + 4 * i);          /* TM_SN_STATUS: bit 21 valid, 12 bits with a sign */
++		if (v & (1u << 21)) {
++			int t = (int)(v << 20) >> 20;
++			hot = t > hot ? t : hot;
++		}
++	}
++	return hot;
++}
++
++static uint32_t
++rail_mv(uint32_t sid, uint32_t conv)
++{
++	uint8_t lo = 0, hi = 0;
++	return lavender_pmic_read(sid, (conv << 8) | 0x40, &lo) || lavender_pmic_read(sid, (conv << 8) | 0x41, &hi) ? 0 : hi << 8 | lo;
++}
++
++static int
++rail_open(uint32_t sid, uint32_t conv, vm_offset_t *ch)
++{
++	vm_offset_t core = ml_io_map(SPMI_CORE_PA, 0x1000), own = ml_io_map(OWNERS_PA, 0x1000);
++	for (uint32_t i = 0; core && own && i < 512; i++) {
++		uint32_t v = R32(core, 0x800 + 4 * i);
++		if (v && ((v >> 8) & 0xfff) == ((sid << 8) | conv)) {
++			uint32_t who = R32(own, 0x700 + 4 * i) & 7;
++			printf("SWEET CPUCLK: converter %x:%02x is channel %u, owner %u\n", sid, conv, i, who);
++			*ch = who == 0 ? ml_io_map(WRITES_PA + 0x8000ul * i, 0x1000) : 0;
++			return *ch ? 0 : EPERM;
++		}
++	}
++	return ENOENT;
++}
++
++static int
++rail_set(vm_offset_t ch, uint32_t mv)
++{
++	uint32_t st = 0;
++	sweet_pmic_lock();
++	W32(ch, 0x10, mv & 0xffff);
++	__asm__ volatile ("dmb oshst" ::: "memory");
++	W32(ch, 0x00, (0x40u << 4) | 1);        /* EXT_WRITEL, 2 bytes from 0x40 */
++	__asm__ volatile ("dsb osh" ::: "memory");
++	for (uint32_t i = 0; i < 1000 && !((st = R32(ch, 0x08)) & 1); i++) {
++		spin_us(1);
++	}
++	sweet_pmic_unlock();
++	return (st & 0xf) == 1 ? 0 : EIO;
++}
++
++/* up only, 4 mV at a time, each read back */
++static int
++rail_raise(vm_offset_t ch, uint32_t sid, uint32_t conv, uint32_t to)
++{
++	uint32_t mv = rail_mv(sid, conv);
++	while (mv != 0 && mv < to) {
++		uint32_t next = mv + 4 < to ? mv + 4 : to;
++		int e = rail_set(ch, next);
++		spin_us(20);
++		mv = rail_mv(sid, conv);
++		if (e || mv != next) {
++			printf("SWEET CPUCLK: %u mV refused (%d), the rail says %u\n", next, e, mv);
++			return EIO;
++		}
++	}
++	gold_mv = mv;
++	return mv == to ? 0 : EIO;
++}
++
++static bool
++boost_words(DTEntry e, const char *name, uint32_t *to, uint32_t n)
++{
++	void const *p;
++	unsigned int size;
++	if (SecureDTGetProperty(e, name, &p, &size) != kSuccess || size != 4 * n) {
++		return false;
++	}
++	memcpy(to, p, size);
++	return true;
++}
++
++static void
++gold_boost(__unused void *arg, __unused wait_result_t w)
++{
++	DTEntry e;
++	uint32_t mhz[2], rail[3], mv[2], hot[2], charge, st;
++	vm_offset_t ch = 0, apcs = ml_io_map(0x179d0000, 0x1000);
++	tsens = ml_io_map(0x10ae000, 0x1000);
++	if (SecureDTLookupEntry(NULL, "/cpu-boost", &e) != kSuccess || !boost_words(e, "mhz", mhz, 2) || !boost_words(e, "rail", rail, 3) ||
++	    !boost_words(e, "millivolts", mv, 2) || !boost_words(e, "celsius", hot, 2) || !boost_words(e, "battery", &charge, 1) || !apcs || !tsens) {
++		return;
++	}
++	gold_temp = chip_temp();
++	gold_mv = rail_mv(rail[0], rail[1]);
++	uint32_t second = rail_mv(rail[0], rail[2]);
++	uint8_t g1[2] = {}, g2[2] = {}, m[2] = {};
++	for (uint32_t i = 0; i < 2; i++) {
++		(void)lavender_pmic_read(rail[0], (rail[1 + i] << 8) | 0xc0, &g1[i]);
++		(void)lavender_pmic_read(rail[0], (rail[1 + i] << 8) | 0xc1, &g2[i]);
++		(void)lavender_pmic_read(rail[0], (rail[1 + i] << 8) | 0x45, &m[i]);
++	}
++	printf("SWEET CPUCLK: boost: %d.%d C, rail %u and %u mV, together %02x %02x, %02x %02x, mode %02x %02x\n", gold_temp / 10, gold_temp % 10,
++	    gold_mv, second, g1[0], g2[0], g1[1], g2[1], m[0], m[1]);
++	int err = rail_open(rail[0], rail[1], &ch);
++	printf("SWEET CPUCLK: boost: caches' supply: asked %08x, is %08x\n", R32(apcs, 0x10), R32(apcs, 0x18));
++	if (err || gold_temp == -1000 || gold_mv < 800 || gold_mv > mv[1] || second != gold_mv || mv[1] > 912) {
++		printf("SWEET CPUCLK: boost: not as expected (%d): left at %u MHz\n", err, gold_mhz);
++		return;
++	}
++	if (rail_raise(ch, rail[0], rail[1], mv[0])) {
++		return;
++	}
++	spin_us(200);
++	if (((st = R32(apcs, 0x18)) & 0x1f) != 3) {
++		W32(apcs, 0x10, 2);                     /* the caches from the cores' own supply */
++		__asm__ volatile ("dsb sy" ::: "memory");
++		uint64_t end = deadline_ms(2);
++		while (((st = R32(apcs, 0x18)) & 0x1f) != 3 && mach_absolute_time() < end) {
++		}
++		printf("SWEET CPUCLK: boost: caches' supply is now %08x\n", st);
++		if ((st & 0x1f) != 3) {
++			W32(apcs, 0x10, 0);
++			return;
++		}
++	}
++	if (rail_raise(ch, rail[0], rail[1], mv[1])) {
++		return;
++	}
++	spin_us(200);
++	bool said = false;
++	for (;;) {
++		uint8_t soc = 0;
++		gold_temp = chip_temp();
++		bool low = lavender_pmic_read(0, 0x4009, &soc) == 0 && soc * 100u < charge * 255u;
++		bool high = gold_mhz > mhz[0] + 20;
++		if (high && (low || gold_temp == -1000 || gold_temp >= (int)hot[0] * 10)) {
++			(void)gold_set(mhz[0]);
++			printf("SWEET CPUCLK: %d.%d C%s: %u MHz\n", gold_temp / 10, gold_temp % 10, low ? ", battery low" : "", gold_mhz);
++		} else if (!high && !low && gold_temp != -1000 && gold_temp <= (int)hot[1] * 10) {
++			err = gold_set(mhz[1]);
++			if (!said || err) {
++				printf("SWEET CPUCLK: fast cores at %u MHz, %u mV, %d.%d C\n", gold_mhz, gold_mv, gold_temp / 10, gold_temp % 10);
++				said = true;
++			}
++			if (err) {
++				return;
++			}
++		}
++		assert_wait_timeout((event_t)&gold_temp, THREAD_UNINT, 500, NSEC_PER_MSEC);
++		(void)thread_block(THREAD_CONTINUE_NULL);
++	}
++}
++
++/* "gpu cpu" */
++void
++sweet_cpu_state(char *out, size_t n)
++{
++	int t = tsens ? chip_temp() : -1000;
++	snprintf(out, n, "cpu: %u MHz, %u mV, %d.%d C", gold_mhz, gold_mv, t / 10, t < 0 ? -t % 10 : t % 10);
++}
+ 
+ void
+ sweet_gold_clock(void)
+ {
+ 	uint32_t mhz = 0;
++	thread_t t;
+ 	PE_parse_boot_argn("goldmhz", &mhz, sizeof(mhz));
+-	uint32_t lval = mhz == 1113 ? 58 : mhz == 1401 ? 73 : mhz == 1747 ? 91 : 0;
+-	vm_offset_t pll = lval ? ml_io_map(0x17816000, 0x1000) : 0, rcg = lval ? ml_io_map(0x17811000, 0x1000) : 0;
+-	if (!pll || !rcg) {
++	if (mhz != 1113 && mhz != 1401 && mhz != 1747) {
+ 		return;
+ 	}
+-#define W32(b, o, v) (*(volatile uint32_t *)((b) + (o)) = (v))
+-#define R32(b, o) (*(volatile uint32_t *)((b) + (o)))
+-	if ((R32(rcg, 0x54) & 0x700) != 0x400) {
+-		printf("SWEET CPUCLK: source 0x%08x is not GPLL0: left alone\n", R32(rcg, 0x54));
++	gold_pll = ml_io_map(0x17816000, 0x1000);
++	gold_rcg = ml_io_map(0x17811000, 0x1000);
++	if (!gold_pll || !gold_rcg) {
+ 		return;
+ 	}
+-	W32(pll, 0x0, 0x0);                     /* off (nothing runs from it) */
+-	W32(pll, 0x4, lval);
+-	W32(pll, 0x10, 0x20004aa8);             /* CONFIG_CTL_LO */
+-	__asm__ volatile ("dsb sy" ::: "memory");
+-	W32(pll, 0x0, 0x2);                     /* BYPASSNL */
+-	__asm__ volatile ("dsb sy" ::: "memory");
+-	spin_us(10);
+-	W32(pll, 0x0, 0x6);                     /* + RESET_N */
+-	__asm__ volatile ("dsb sy" ::: "memory");
+-	spin_us(75);
+-	W32(pll, 0x0, 0x7);                     /* + OUTCTRL */
+-	__asm__ volatile ("dsb sy" ::: "memory");
+-	uint64_t end = deadline_ms(5);
+-	while (!(R32(pll, 0x2c) & (1u << 16)) && mach_absolute_time() < end) {
++	if ((R32(gold_rcg, 0x54) & 0x700) != 0x400) {
++		printf("SWEET CPUCLK: source 0x%08x is not GPLL0: left alone\n", R32(gold_rcg, 0x54));
++		return;
+ 	}
+-	if (!(R32(pll, 0x2c) & (1u << 16))) {
+-		printf("SWEET CPUCLK: PLL did not lock (0x%08x): staying at 600 MHz\n", R32(pll, 0x2c));
++	if (gold_set(mhz)) {
+ 		return;
+ 	}
+-	W32(rcg, 0x54, 0x301);                  /* PLL_MAIN_SEL, div 1 */
+-	W32(rcg, 0x50, R32(rcg, 0x50) | 0x3);
+-	end = deadline_ms(5);
+-	while ((R32(rcg, 0x50) & 0x1) && mach_absolute_time() < end) {
++	printf("SWEET CPUCLK: fast cores at %u MHz (source 0x%08x)\n", gold_mhz, R32(gold_rcg, 0x54));
++	if (kernel_thread_start(gold_boost, NULL, &t) == KERN_SUCCESS) {
++		thread_deallocate(t);
+ 	}
+-	printf("SWEET CPUCLK: fast cores at %u MHz (source 0x%08x)\n", lval * 192 / 10, R32(rcg, 0x54));
+-#undef W32
+-#undef R32
+ }
+ 
+ void sweet_sdgrow_init(void);
+diff --git a/bsd/dev/sweet_gpu.c b/bsd/dev/sweet_gpu.c
+index 037974a..206b183 100644
+--- a/bsd/dev/sweet_gpu.c
++++ b/bsd/dev/sweet_gpu.c
+@@ -2068,6 +2068,11 @@ sweet_gpu_cmd(const char *c, char *out, size_t n)
+ 		sweet_sample(c + 11, out, n);
+ 		return;
+ 	}
++	if (strcmp(c, "gpu cpu") == 0) {
++		extern void sweet_cpu_state(char *out, size_t n);       /* sweet_board.c */
++		sweet_cpu_state(out, n);
++		return;
++	}
+ 	if (strcmp(c, "gpu fps") == 0) {
+ 		extern void sweet_fb_fps(char *out, size_t n);          /* SweetFramebuffer.cpp */
+ 		sweet_fb_fps(out, n);

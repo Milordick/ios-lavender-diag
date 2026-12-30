@@ -138,6 +138,19 @@ def gpu_speed_node():
     ])
 
 
+def cpu_boost_node():
+    """Kernel 0408: the fast cores above 1747 MHz, with Android's numbers for this chip (its fuses say 898 mV at 2150 MHz,
+    the stock ceiling is 908; the caches change their supply at 872). rail: PMIC slave 1, converters S2 and S3."""
+    return node('cpu-boost', [
+        ('AAPL,phandle', u32(0x43505501)),
+        ('mhz', u32(1747, 2150)),
+        ('rail', u32(1, 0x17, 0x1a)),
+        ('millivolts', u32(872, 904)),
+        ('celsius', u32(70, 60)),
+        ('battery', u32(15)),
+    ])
+
+
 def torch_node():
     """Kernel 0375: the flashlight's current at the lowest and the highest level (Android's own is 100 mA; iOS starts at a quarter)."""
     return node('torch', [
@@ -502,7 +515,7 @@ def build(seed=None, qemu=False, highmem=False, native=False, midmem=False):
         ('manufacturer', cstr('Apple Inc.')),
         ('#address-cells', u32(2)),
         ('#size-cells', u32(2)),
-    ], [chosen, defaults, cpus, arm_io, fbcon, buttons] + product + ([pstore, ipa, baseband, sandbox_node(), memory_share_node(), torch_node(), backlight_node(), usb_start_node(), gpu_speed_node(), bluetooth_node(), camera_node(), video_node(), sd_card_node(), touch_node()] if lavender else [] if qemu else [ufs]))
+    ], [chosen, defaults, cpus, arm_io, fbcon, buttons] + product + ([pstore, ipa, baseband, sandbox_node(), memory_share_node(), torch_node(), backlight_node(), usb_start_node(), gpu_speed_node(), bluetooth_node(), camera_node(), video_node(), sd_card_node(), touch_node(), cpu_boost_node()] if lavender else [] if qemu else [ufs]))
 
 
 if __name__ == '__main__':
