@@ -14,7 +14,7 @@ JOBS = """
     com.apple.nanoprefsyncd.2 com.apple.nanophone com.apple.nanomediaremotelinkagent com.apple.appconduitd
     com.apple.magicswitchd.companion com.apple.brook.brookcompaniond
     com.apple.mobile.softwareupdated com.apple.softwareupdateservicesd com.apple.peakpowermanagerd
-    com.apple.mediastream.mstreamd com.apple.MobileInternetSharing com.apple.driverkitd org.sweet.gputest
+    com.apple.mediastream.mstreamd com.apple.MobileInternetSharing com.apple.driverkitd
 """.split()
 
 with open(sys.argv[1], 'rb') as f:
