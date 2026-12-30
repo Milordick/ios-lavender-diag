@@ -1,0 +1,171 @@
+--- a/bsd/dev/sweet_sdhc.c
++++ b/bsd/dev/sweet_sdhc.c
+@@ -40,10 +40,13 @@
+ #include <arm/caches_internal.h>
+ #include <vm/pmap.h>
+ #include <vm/vm_kern.h>
++#include <mach/memory_object_types.h>
++#include <vm/vm_pageout.h>
+ #include "sweet_irq.h"
+ 
+ extern vm_offset_t ml_io_map(vm_offset_t phys_addr, vm_size_t size);
+ extern ppnum_t pmap_find_phys(pmap_t pmap, addr64_t va);
++extern vm_map_address_t phystokv(uint64_t pa);
+ extern kern_return_t kernel_thread_start(thread_continue_t, void *, thread_t *);
+ extern void thread_deallocate(thread_t);
+ extern boolean_t set_vm_privilege(boolean_t);
+@@ -379,7 +382,7 @@
+ 		}
+ 		wr(R_BLKSZ, (blocks << 16) | cmd_blksz);
+ 		xm = XM_DMA | (cmd_write ? 0 : XM_READ) | XM_BLKCNT_EN | (blocks > 1 ? XM_MULTI | XM_AUTO_CMD12 : 0);
+-		if (cmd_write) {
++		if (cmd_write && buf != (uint8_t *)(sh->dma + DMA_DATA_OFF)) {
+ 			memcpy((void *)(sh->dma + DMA_DATA_OFF), buf, len);
+ 		}
+ 		flags |= CMD_DATA;
+@@ -426,7 +429,9 @@
+ 		wr(R_INTSTAT, IS_XFER_DONE);
+ 		if (blocks && !cmd_write) {
+ 			flush_dcache64((addr64_t)(sh->dma_pa + DMA_DATA_OFF), len, TRUE);
+-			memcpy(buf, (const void *)(sh->dma + DMA_DATA_OFF), len);
++			if (buf != (uint8_t *)(sh->dma + DMA_DATA_OFF)) {
++				memcpy(buf, (const void *)(sh->dma + DMA_DATA_OFF), len);
++			}
+ 		}
+ 	}
+ 	*errbits = 0;
+@@ -488,6 +493,10 @@
+ 	while (blocks) {
+ 		uint32_t n = MIN(blocks, MAX_BLOCKS);
+ 		int e = sdhc_cmd(n > 1 ? 18 : 17, (uint32_t)lba, R1, buf, n, &resp, &err);
++		if (!e && (resp & R1_ERRORS)) {
++			e = EIO;
++			err = resp;
++		}
+ 		if (e && e != EINVAL && ++try < SDHC_TRIES) {
+ 			sdhc_settle("read", lba, e, err, try);
+ 			continue;
+@@ -1185,6 +1194,62 @@
+ 	return 0;
+ }
+ 
++/*
++ * 0417: write/read a cluster buffer's UPL pages through the kernel physical map
++ * instead of buf_map()'s alias. The alias is a list of shadow pages that can be
++ * absent/faulting; a store fault there while sweet_sdhc_lock is held left the old
++ * synchronous driver (and could leave the new worker) stuck forever. UPL pages
++ * are kept wired/busy for the I/O, so their physical pages are stable and the
++ * physical map is always present. Non-cluster or device buffers keep buf_map().
++ */
++static bool
++sdp_upl_ok(buf_t bp, uint32_t count)
++{
++	upl_t upl = buf_upl(bp);
++	if (!(buf_flags(bp) & B_CLUSTER) || upl == NULL || count == 0) {
++		return false;
++	}
++	upl_page_info_t *pl = UPL_GET_INTERNAL_PAGE_LIST(upl);
++	if (pl == NULL) {
++		return false;
++	}
++	uint64_t pos = buf_uploffset(bp);
++	uint64_t end = pos + count;
++	while (pos < end) {
++		uint32_t pg = (uint32_t)(pos / PAGE_SIZE);
++		ppnum_t pn = upl_phys_page(pl, (int)pg);
++		if (pn == 0 || upl_device_page(pl + pg)) {
++			return false;
++		}
++		pos = ((uint64_t)pg + 1) * PAGE_SIZE;
++	}
++	return true;
++}
++
++static void
++sdp_upl_copy(buf_t bp, uint32_t off, void *kbuf, uint32_t len, bool to_buf)
++{
++	upl_t upl = buf_upl(bp);
++	upl_page_info_t *pl = UPL_GET_INTERNAL_PAGE_LIST(upl);
++	uint64_t pos = (uint64_t)buf_uploffset(bp) + off;
++	uint8_t *k = (uint8_t *)kbuf;
++	while (len != 0) {
++		uint32_t pg = (uint32_t)(pos / PAGE_SIZE);
++		uint32_t po = (uint32_t)(pos % PAGE_SIZE);
++		uint32_t n = MIN(len, (uint32_t)PAGE_SIZE - po);
++		ppnum_t pn = upl_phys_page(pl, (int)pg);
++		uint8_t *p = (uint8_t *)phystokv((uint64_t)pn << PAGE_SHIFT) + po;
++		if (to_buf) {
++			memcpy(p, k, n);
++		} else {
++			memcpy(k, p, n);
++		}
++		k += n;
++		pos += n;
++		len -= n;
++	}
++}
++
+ static void
+ sdp_transfer(buf_t bp)
+ {
+@@ -1193,8 +1258,9 @@
+ 	uint64_t off = (uint64_t)buf_blkno(bp) * sdp.secsize;
+ 	uint32_t count = buf_count(bp);
+ 	bool read = (buf_flags(bp) & B_READ) != 0;
++	bool direct_upl = sdp_upl_ok(bp, count);
+ 
+-	if (buf_map(bp, &vaddr)) {
++	if (!direct_upl && buf_map(bp, &vaddr)) {
+ 		buf_seterror(bp, EIO);
+ 		buf_biodone(bp);
+ 		return;
+@@ -1212,16 +1278,35 @@
+ 		lck_mtx_lock(&sweet_sdhc_lock);
+ 		sh = &sd_host;
+ 		cmd_blksz = BLK;
+-		if (whole) {
++		if (whole && direct_upl) {
++			uint8_t *dma = (uint8_t *)(sd_host.dma + DMA_DATA_OFF);
++			if (read) {
++				error = sdhc_read(lba, blocks, dma);
++				if (!error) {
++					sdp_upl_copy(bp, done, dma, blocks * BLK, true);
++				}
++			} else {
++				sdp_upl_copy(bp, done, dma, blocks * BLK, false);
++				error = sdhc_write(lba, blocks, dma);
++			}
++		} else if (whole) {
+ 			error = read ? sdhc_read(lba, blocks, (uint8_t *)vaddr + done) :
+ 			    sdhc_write(lba, blocks, (const uint8_t *)vaddr + done);
+ 		} else {
+ 			/* part of a sector */
+ 			error = sdhc_read(lba, blocks, sdp.bounce);
+ 			if (!error && read) {
+-				memcpy(vaddr + done, sdp.bounce + skip, want);
++				if (direct_upl) {
++					sdp_upl_copy(bp, done, sdp.bounce + skip, want, true);
++				} else {
++					memcpy(vaddr + done, sdp.bounce + skip, want);
++				}
+ 			} else if (!error) {
+-				memcpy(sdp.bounce + skip, vaddr + done, want);
++				if (direct_upl) {
++					sdp_upl_copy(bp, done, sdp.bounce + skip, want, false);
++				} else {
++					memcpy(sdp.bounce + skip, vaddr + done, want);
++				}
+ 				error = sdhc_write(lba, blocks, sdp.bounce);
+ 			}
+ 		}
+@@ -1232,7 +1317,9 @@
+ 			buf_setresid(bp, count - done);
+ 		}
+ 	}
+-	buf_unmap(bp);
++	if (!direct_upl) {
++		buf_unmap(bp);
++	}
+ 	if (error) {
+ 		buf_seterror(bp, EIO);
+ 	}
