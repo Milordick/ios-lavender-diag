@@ -14,70 +14,108 @@
  extern kern_return_t kernel_thread_start(thread_continue_t, void *, thread_t *);
  extern void thread_deallocate(thread_t);
  extern boolean_t set_vm_privilege(boolean_t);
-@@ -379,7 +382,7 @@
- 		}
- 		wr(R_BLKSZ, (blocks << 16) | cmd_blksz);
- 		xm = XM_DMA | (cmd_write ? 0 : XM_READ) | XM_BLKCNT_EN | (blocks > 1 ? XM_MULTI | XM_AUTO_CMD12 : 0);
--		if (cmd_write) {
-+		if (cmd_write && buf != (uint8_t *)(sh->dma + DMA_DATA_OFF)) {
- 			memcpy((void *)(sh->dma + DMA_DATA_OFF), buf, len);
- 		}
- 		flags |= CMD_DATA;
-@@ -426,7 +429,9 @@
- 		wr(R_INTSTAT, IS_XFER_DONE);
- 		if (blocks && !cmd_write) {
- 			flush_dcache64((addr64_t)(sh->dma_pa + DMA_DATA_OFF), len, TRUE);
--			memcpy(buf, (const void *)(sh->dma + DMA_DATA_OFF), len);
-+			if (buf != (uint8_t *)(sh->dma + DMA_DATA_OFF)) {
-+				memcpy(buf, (const void *)(sh->dma + DMA_DATA_OFF), len);
-+			}
- 		}
- 	}
- 	*errbits = 0;
-@@ -488,6 +493,10 @@
- 	while (blocks) {
- 		uint32_t n = MIN(blocks, MAX_BLOCKS);
- 		int e = sdhc_cmd(n > 1 ? 18 : 17, (uint32_t)lba, R1, buf, n, &resp, &err);
-+		if (!e && (resp & R1_ERRORS)) {
-+			e = EIO;
-+			err = resp;
-+		}
- 		if (e && e != EINVAL && ++try < SDHC_TRIES) {
- 			sdhc_settle("read", lba, e, err, try);
- 			continue;
-@@ -1185,6 +1194,62 @@
+@@ -196,6 +199,48 @@
+ static LCK_GRP_DECLARE(sweet_sdhc_grp, "sweet_sdhc");
+ static LCK_MTX_DECLARE(sweet_sdhc_lock, &sweet_sdhc_grp);
+ 
++/* 0418: lockless SD worker snapshot for "gpu sdhc" and the USB heartbeat */
++static volatile uint32_t sd_dbg_stage, sd_dbg_read, sd_dbg_lba, sd_dbg_blocks, sd_dbg_done, sd_dbg_count;
++static volatile uint32_t sd_dbg_direct, sd_dbg_reason, sd_dbg_uplflags, sd_dbg_pg, sd_dbg_pn, sd_dbg_buf_flags;
++static volatile uint64_t sd_dbg_uplsize, sd_dbg_uploff, sd_dbg_xfers, sd_dbg_ok, sd_dbg_fb, sd_dbg_last;
++
++static inline void
++sd_dbg_set(uint32_t st)
++{
++	sd_dbg_stage = st;
++	sd_dbg_last = mach_absolute_time();
++}
++
++static const char *
++sd_dbg_stage_name(uint32_t st)
++{
++	switch (st) {
++	case 0: return "idle";
++	case 1: return "setup";
++	case 2: return "lock";
++	case 3: return "xfer";
++	case 4: return "copy";
++	case 5: return "unmap";
++	case 6: return "done";
++	default: return "?";
++	}
++}
++
++void
++sweet_sdhc_state(char *out, size_t n)
++{
++	uint64_t now = mach_absolute_time(), age = 0, last = sd_dbg_last;
++	if (last != 0 && now > last) {
++		absolutetime_to_nanoseconds(now - last, &age);
++	}
++	snprintf(out, n, "sd st=%u(%s) age=%llums read=%u lba=%08x blk=%u done=%u/%u dir=%u xfers=%llu ok=%llu fb=%llu rsn=%u uplfl=%x usz=%llu uoff=%llu pg=%u pn=%x bfl=%x",
++	    sd_dbg_stage, sd_dbg_stage_name(sd_dbg_stage), age / NSEC_PER_MSEC, sd_dbg_read,
++	    sd_dbg_lba, sd_dbg_blocks, sd_dbg_done, sd_dbg_count, sd_dbg_direct,
++	    (unsigned long long)sd_dbg_xfers, (unsigned long long)sd_dbg_ok, (unsigned long long)sd_dbg_fb,
++	    sd_dbg_reason, sd_dbg_uplflags, (unsigned long long)sd_dbg_uplsize,
++	    (unsigned long long)sd_dbg_uploff, sd_dbg_pg, sd_dbg_pn, sd_dbg_buf_flags);
++}
++
+ static inline uint32_t
+ rd(uint32_t off)
+ {
+@@ -1185,6 +1230,89 @@
  	return 0;
  }
  
-+/*
-+ * 0417: write/read a cluster buffer's UPL pages through the kernel physical map
-+ * instead of buf_map()'s alias. The alias is a list of shadow pages that can be
-+ * absent/faulting; a store fault there while sweet_sdhc_lock is held left the old
-+ * synchronous driver (and could leave the new worker) stuck forever. UPL pages
-+ * are kept wired/busy for the I/O, so their physical pages are stable and the
-+ * physical map is always present. Non-cluster or device buffers keep buf_map().
-+ */
 +static bool
 +sdp_upl_ok(buf_t bp, uint32_t count)
 +{
 +	upl_t upl = buf_upl(bp);
++	sd_dbg_uplflags = 0;
++	sd_dbg_uplsize = 0;
++	sd_dbg_uploff = 0;
++	sd_dbg_pg = 0;
++	sd_dbg_pn = 0;
++	sd_dbg_buf_flags = (uint32_t)buf_flags(bp);
 +	if (!(buf_flags(bp) & B_CLUSTER) || upl == NULL || count == 0) {
++		sd_dbg_reason = 1;
++		return false;
++	}
++	bool is_vec = vector_upl_is_valid(upl);
++	sd_dbg_uplflags = (uint32_t)upl->flags;
++	sd_dbg_uplsize = (uint64_t)upl->u_size;
++	if (!(upl->flags & UPL_INTERNAL) && !is_vec) {
++		sd_dbg_reason = 2;
++		return false;
++	}
++	if (upl->flags & UPL_DEVICE_MEMORY) {
++		sd_dbg_reason = 3;
 +		return false;
 +	}
 +	upl_page_info_t *pl = UPL_GET_INTERNAL_PAGE_LIST(upl);
 +	if (pl == NULL) {
++		sd_dbg_reason = 4;
 +		return false;
 +	}
-+	uint64_t pos = buf_uploffset(bp);
-+	uint64_t end = pos + count;
++	uint64_t pos = (uint64_t)buf_uploffset(bp);
++	uint64_t end = pos + (uint64_t)count;
++	sd_dbg_uploff = pos;
++	if (end < pos || end > (uint64_t)upl->u_size) {
++		sd_dbg_reason = 5;
++		return false;
++	}
 +	while (pos < end) {
 +		uint32_t pg = (uint32_t)(pos / PAGE_SIZE);
 +		ppnum_t pn = upl_phys_page(pl, (int)pg);
++		sd_dbg_pg = pg;
++		sd_dbg_pn = (uint32_t)pn;
 +		if (pn == 0 || upl_device_page(pl + pg)) {
++			sd_dbg_reason = 6;
 +			return false;
 +		}
 +		pos = ((uint64_t)pg + 1) * PAGE_SIZE;
 +	}
++	sd_dbg_reason = 0;
 +	return true;
 +}
 +
@@ -93,11 +131,18 @@
 +		uint32_t po = (uint32_t)(pos % PAGE_SIZE);
 +		uint32_t n = MIN(len, (uint32_t)PAGE_SIZE - po);
 +		ppnum_t pn = upl_phys_page(pl, (int)pg);
-+		uint8_t *p = (uint8_t *)phystokv((uint64_t)pn << PAGE_SHIFT) + po;
-+		if (to_buf) {
-+			memcpy(p, k, n);
++		if (pn == 0) {
++			/* sdp_upl_ok checked every page before the transfer; keep it safe anyway */
++			if (to_buf) {
++				bzero(k, n);
++			}
 +		} else {
-+			memcpy(k, p, n);
++			uint8_t *p = (uint8_t *)phystokv((uint64_t)pn << PAGE_SHIFT) + po;
++			if (to_buf) {
++				memcpy(p, k, n);
++			} else {
++				memcpy(k, p, n);
++			}
 +		}
 +		k += n;
 +		pos += n;
@@ -108,31 +153,58 @@
  static void
  sdp_transfer(buf_t bp)
  {
-@@ -1193,8 +1258,9 @@
+@@ -1193,10 +1321,24 @@
  	uint64_t off = (uint64_t)buf_blkno(bp) * sdp.secsize;
  	uint32_t count = buf_count(bp);
  	bool read = (buf_flags(bp) & B_READ) != 0;
-+	bool direct_upl = sdp_upl_ok(bp, count);
++	bool direct_upl = false;
  
 -	if (buf_map(bp, &vaddr)) {
++	sd_dbg_set(1);
++	sd_dbg_read = read ? 1 : 0;
++	sd_dbg_count = count;
++	sd_dbg_done = 0;
++	direct_upl = sdp_upl_ok(bp, count);
++	sd_dbg_direct = direct_upl ? 1 : 0;
++	if (direct_upl) {
++		sd_dbg_ok++;
++	} else {
++		sd_dbg_fb++;
++	}
 +	if (!direct_upl && buf_map(bp, &vaddr)) {
  		buf_seterror(bp, EIO);
  		buf_biodone(bp);
++		sd_dbg_xfers++;
++		sd_dbg_set(6);
  		return;
-@@ -1212,16 +1278,35 @@
+ 	}
+ 	for (uint32_t done = 0; done < count && !error;) {
+@@ -1209,19 +1351,51 @@
+ 		if (lba < sdp.first || lba + blocks > sdp.first + sdp.nsect) {
+ 			panic("SWEET SDHC: I/O outside the partition (lba 0x%llx n %u)", lba, blocks);
+ 		}
++		sd_dbg_lba = (uint32_t)lba;
++		sd_dbg_blocks = blocks;
++		sd_dbg_done = done;
++		sd_dbg_set(2);
  		lck_mtx_lock(&sweet_sdhc_lock);
  		sh = &sd_host;
  		cmd_blksz = BLK;
 -		if (whole) {
++		sd_dbg_set(3);
 +		if (whole && direct_upl) {
 +			uint8_t *dma = (uint8_t *)(sd_host.dma + DMA_DATA_OFF);
 +			if (read) {
 +				error = sdhc_read(lba, blocks, dma);
 +				if (!error) {
++					sd_dbg_set(4);
 +					sdp_upl_copy(bp, done, dma, blocks * BLK, true);
++					sd_dbg_set(3);
 +				}
 +			} else {
++				sd_dbg_set(4);
 +				sdp_upl_copy(bp, done, dma, blocks * BLK, false);
++				sd_dbg_set(3);
 +				error = sdhc_write(lba, blocks, dma);
 +			}
 +		} else if (whole) {
@@ -143,29 +215,188 @@
  			error = sdhc_read(lba, blocks, sdp.bounce);
  			if (!error && read) {
 -				memcpy(vaddr + done, sdp.bounce + skip, want);
++				sd_dbg_set(4);
 +				if (direct_upl) {
 +					sdp_upl_copy(bp, done, sdp.bounce + skip, want, true);
 +				} else {
 +					memcpy(vaddr + done, sdp.bounce + skip, want);
 +				}
++				sd_dbg_set(3);
  			} else if (!error) {
 -				memcpy(sdp.bounce + skip, vaddr + done, want);
++				sd_dbg_set(4);
 +				if (direct_upl) {
 +					sdp_upl_copy(bp, done, sdp.bounce + skip, want, false);
 +				} else {
 +					memcpy(sdp.bounce + skip, vaddr + done, want);
 +				}
++				sd_dbg_set(3);
  				error = sdhc_write(lba, blocks, sdp.bounce);
  			}
  		}
-@@ -1232,7 +1317,9 @@
+@@ -1230,13 +1404,19 @@
+ 		if (!error) {
+ 			done += want;
  			buf_setresid(bp, count - done);
++			sd_dbg_done = done;
  		}
  	}
 -	buf_unmap(bp);
++	sd_dbg_set(5);
 +	if (!direct_upl) {
 +		buf_unmap(bp);
 +	}
  	if (error) {
  		buf_seterror(bp, EIO);
  	}
+ 	buf_biodone(bp);
++	sd_dbg_xfers++;
++	sd_dbg_set(6);
+ }
+ 
+ /*
+@@ -1292,6 +1472,7 @@
+ 	for (;;) {
+ 		bool write = sdq_wr.first && (!sdq_rd.first || reads >= 8);
+ 		if (!write && !sdq_rd.first) {
++			sd_dbg_set(0);
+ 			(void)lck_mtx_sleep(&sdq_lock, LCK_SLEEP_DEFAULT, (event_t)&sdq_rd, THREAD_UNINT);
+ 			continue;
+ 		}
+--- a/bsd/dev/sweet_gpu.c
++++ b/bsd/dev/sweet_gpu.c
+@@ -2138,6 +2138,11 @@
+ 		screen_snapread(c + 13, out, n);
+ 		return;
+ 	}
++	if (strcmp(c, "gpu sdhc") == 0) {
++		extern void sweet_sdhc_state(char *out, size_t n);       /* sweet_sdhc.c */
++		sweet_sdhc_state(out, n);
++		return;
++	}
+ 	if (strcmp(c, "gpu ps") == 0) {
+ 		extern void sweet_ps(char *out, size_t n);      /* sweet_ps.c */
+ 		sweet_ps(out, n);
+--- a/bsd/dev/sweet_usb.c
++++ b/bsd/dev/sweet_usb.c
+@@ -6780,10 +6780,23 @@
+ }
+ 
+ static void
++ud_cmd_thread(void *arg __unused, wait_result_t wr __unused)
++{
++	socket_t cso = NULL;
++	for (;;) {
++		ud_sleep_ms(100);
++		if (!ud.configured) {
++			continue;
++		}
++		ud_cmd_poll(&cso);
++	}
++}
++
++static void
+ ud_log_thread(void *arg __unused, wait_result_t wr __unused)
+ {
+ 	static char chunk[1400];
+-	socket_t so = NULL, cso = NULL;
++	socket_t so = NULL;
+ 	struct sockaddr_in to;
+ 	uint64_t pos = sweet_log_position();
+ 
+@@ -6798,26 +6811,75 @@
+ 		if (!ud.configured) {
+ 			continue;
+ 		}
+-		ud_cmd_poll(&cso);
+ 		if (so == NULL && sock_socket(PF_INET, SOCK_DGRAM, IPPROTO_UDP, NULL, NULL, &so) != 0) {
+ 			so = NULL;
+ 			continue;
+ 		}
+-		uint32_t n;
+-		while ((n = sweet_log_copy(&pos, chunk, sizeof(chunk))) > 0) {
++		for (;;) {
++			uint64_t old = pos;
++			uint32_t n = sweet_log_copy(&pos, chunk, sizeof(chunk));
++			if (n == 0) {
++				break;
++			}
+ 			struct iovec iov = { .iov_base = chunk, .iov_len = n };
+ 			struct msghdr msg = {
+ 				.msg_name = &to, .msg_namelen = sizeof(to),
+ 				.msg_iov = &iov, .msg_iovlen = 1,
+ 			};
+ 			size_t sent = 0;
+-			if (sock_send(so, &msg, 0, &sent) != 0) {
+-				break;          /* no route/ARP yet: retry later */
++			if (sock_send(so, &msg, MSG_DONTWAIT, &sent) != 0) {
++				pos = old;      /* no route/ARP or buffer full: retry later, lose nothing */
++				break;
+ 			}
+ 		}
+ 	}
+ }
+ 
++/*
++ * 0418: a lockless liveness heartbeat over the USB link, independent of console
++ * output and of the log thread: "SWEETHB n=.. <SDHC state>\n" every second.
++ */
++static void
++ud_hb_thread(void *arg __unused, wait_result_t wr __unused)
++{
++	socket_t so = NULL;
++	struct sockaddr_in to;
++	bzero(&to, sizeof(to));
++	to.sin_len = sizeof(to);
++	to.sin_family = AF_INET;
++	to.sin_port = htons(5140);
++	to.sin_addr.s_addr = htonl(0xc0a80701);
++	uint64_t n = 0;
++	for (;;) {
++		ud_sleep_ms(1000);
++		if (!ud.configured) {
++			continue;
++		}
++		if (so == NULL && sock_socket(PF_INET, SOCK_DGRAM, IPPROTO_UDP, NULL, NULL, &so) != 0) {
++			so = NULL;
++			continue;
++		}
++		extern void sweet_sdhc_state(char *out, size_t n);
++		char st[260], msg[360];
++		sweet_sdhc_state(st, sizeof(st));
++		n++;
++		int len = snprintf(msg, sizeof(msg), "SWEETHB n=%llu %s\n", (unsigned long long)n, st);
++		if (len <= 0) {
++			continue;
++		}
++		if (len > (int)sizeof(msg) - 1) {
++			len = (int)sizeof(msg) - 1;
++		}
++		struct iovec iov = { .iov_base = msg, .iov_len = (size_t)len };
++		struct msghdr m = {
++			.msg_name = &to, .msg_namelen = sizeof(to),
++			.msg_iov = &iov, .msg_iovlen = 1,
++		};
++		size_t sent = 0;
++		(void)sock_send(so, &m, MSG_DONTWAIT, &sent);
++	}
++}
++
+ static bool
+ ud_hw_start(void)
+ {
+@@ -7185,8 +7247,14 @@
+ 	if (quiet <= 0 && ud.ifp != NULL && kernel_thread_start(ud_fw_thread, NULL, &thread) == KERN_SUCCESS) {
+ 		thread_deallocate(thread);
+ 	}
++	if (quiet <= 0 && ud.ifp != NULL && kernel_thread_start(ud_cmd_thread, NULL, &thread) == KERN_SUCCESS) {
++		thread_deallocate(thread);
++	}
+ 	if (livelog && ud.ifp != NULL && kernel_thread_start(ud_log_thread, NULL, &thread) == KERN_SUCCESS) {
+ 		thread_deallocate(thread);
+ 	}
++	if (quiet <= 0 && ud.ifp != NULL && kernel_thread_start(ud_hb_thread, NULL, &thread) == KERN_SUCCESS) {
++		thread_deallocate(thread);
++	}
+ }
+ #endif /* ARM64_BOARD_CONFIG_SWEET */
