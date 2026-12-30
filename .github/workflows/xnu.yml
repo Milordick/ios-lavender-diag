@@ -170,7 +170,7 @@ jobs:
         run: |
           [ -f out/kernel.development.sweet ] || exit 0
           rm -rf pub && mkdir pub
-          cp out/kernel.* out/SHA256SUMS pub/
+          cp out/kernel.development.sweet out/SHA256SUMS pub/
           cd pub
           git init -q
           git config user.email "actions@github.com"
