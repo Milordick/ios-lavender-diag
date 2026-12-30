@@ -146,7 +146,8 @@ def cpu_boost_node():
         ('mhz', u32(1747, 2150)),
         ('rail', u32(1, 0x17, 0x1a)),
         ('millivolts', u32(872, 904)),
-        ('celsius', u32(70, 60)),
+        ('celsius', u32(70, 60, 85, 75)),    # the chip's sensor as Android's kernel; the hottest spot: ours (Android: 95 and more)
+        ('sensor', u32(1)),
         ('battery', u32(15)),
     ])
 

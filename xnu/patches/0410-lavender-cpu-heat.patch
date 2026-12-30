@@ -1,0 +1,107 @@
+From: x <x@x>
+Subject: [PATCH] lavender-0410: two heat limits for the fast cores: the chip as Android, the hottest spot
+
+diff --git a/bsd/dev/sweet_board.c b/bsd/dev/sweet_board.c
+index 8db6e6c..a674494 100755
+--- a/bsd/dev/sweet_board.c
++++ b/bsd/dev/sweet_board.c
+@@ -628,7 +628,8 @@ wdt_start(void)
+  *   mhz        {without, with}: 19.2 MHz * L
+  *   rail       {PMIC slave, first and second converter (they work together)}
+  *   millivolts {where the cores' caches change over from the memories' supply to the cores' own (APM), final}
+- *   celsius    {back to the lower clock, up again}, of the hottest of the chip's sensors
++ *   celsius    {back to the lower clock, up again} by the chip's own sensor, then the same by the hottest spot
++ *   sensor     which of the 14 is the chip's own (Android: 1)
+  *   battery    not below, percent
+  * Voltage first, then the clock. The voltage then stays: only the clock goes down when it is hot.
+  */
+@@ -639,8 +640,8 @@ wdt_start(void)
+ void sweet_gold_clock(void);
+ void sweet_cpu_state(char *out, size_t n);
+ static vm_offset_t gold_pll, gold_rcg, tsens;
+-static volatile uint32_t gold_mhz = 600, gold_mv;
+-static volatile int gold_temp = -1000;          /* tenths of a degree */
++static volatile uint32_t gold_mhz = 600, gold_mv, gold_downs;
++static volatile int gold_temp = -1000, gold_chip = -1000;       /* the hottest spot, the chip; tenths of a degree */
+ 
+ /* the cores run from GPLL0 (600 MHz) while their PLL changes: about 0.1 ms */
+ static int
+@@ -688,16 +689,18 @@ gold_set(uint32_t mhz)
+ 	return 0;
+ }
+ 
+-/* the hottest of the chip's 14 sensors, tenths of a degree; -1000: none answers */
++/* the hottest of the chip's 14 sensors, tenths of a degree, and one of them; -1000: none answers */
+ static int
+-chip_temp(void)
++chip_temp(uint32_t which, int *one)
+ {
+ 	int hot = -1000;
++	*one = -1000;
+ 	for (uint32_t i = 0; i < 14; i++) {
+ 		uint32_t v = R32(tsens, 0xa0 + 4 * i);          /* TM_SN_STATUS: bit 21 valid, 12 bits with a sign */
+ 		if (v & (1u << 21)) {
+ 			int t = (int)(v << 20) >> 20;
+ 			hot = t > hot ? t : hot;
++			*one = i == which ? t : *one;
+ 		}
+ 	}
+ 	return hot;
+@@ -779,14 +782,15 @@ static void
+ gold_boost(__unused void *arg, __unused wait_result_t w)
+ {
+ 	DTEntry e;
+-	uint32_t mhz[2], rail[3], mv[2], hot[2], charge, st;
++	uint32_t mhz[2], rail[3], mv[2], hot[4], sensor, charge, st;
++	int chip;
+ 	vm_offset_t ch[2] = {}, apcs = ml_io_map(0x179d0000, 0x1000);
+ 	tsens = ml_io_map(0x10ae000, 0x1000);
+ 	if (SecureDTLookupEntry(NULL, "/cpu-boost", &e) != kSuccess || !boost_words(e, "mhz", mhz, 2) || !boost_words(e, "rail", rail, 3) ||
+-	    !boost_words(e, "millivolts", mv, 2) || !boost_words(e, "celsius", hot, 2) || !boost_words(e, "battery", &charge, 1) || !apcs || !tsens) {
++	    !boost_words(e, "millivolts", mv, 2) || !boost_words(e, "celsius", hot, 4) || !boost_words(e, "sensor", &sensor, 1) || !boost_words(e, "battery", &charge, 1) || !apcs || !tsens) {
+ 		return;
+ 	}
+-	gold_temp = chip_temp();
++	gold_temp = chip_temp(sensor, &chip);
+ 	gold_mv = rail_mv(rail[0], rail[1]);
+ 	uint32_t second = rail_mv(rail[0], rail[2]);
+ 	uint8_t g1[2] = {}, g2[2] = {}, m[2] = {};
+@@ -827,13 +831,15 @@ gold_boost(__unused void *arg, __unused wait_result_t w)
+ 	bool said = false;
+ 	for (;;) {
+ 		uint8_t soc = 0;
+-		gold_temp = chip_temp();
++		gold_temp = chip_temp(sensor, &chip);
++		gold_chip = chip;
+ 		bool low = lavender_pmic_read(0, 0x4009, &soc) == 0 && soc * 100u < charge * 255u;
+ 		bool high = gold_mhz > mhz[0] + 20;
+-		if (high && (low || gold_temp == -1000 || gold_temp >= (int)hot[0] * 10)) {
++		if (high && (low || chip == -1000 || chip >= (int)hot[0] * 10 || gold_temp >= (int)hot[2] * 10)) {
+ 			(void)gold_set(mhz[0]);
+-			printf("SWEET CPUCLK: %d.%d C%s: %u MHz\n", gold_temp / 10, gold_temp % 10, low ? ", battery low" : "", gold_mhz);
+-		} else if (!high && !low && gold_temp != -1000 && gold_temp <= (int)hot[1] * 10) {
++			gold_downs++;
++			printf("SWEET CPUCLK: chip %d C, hottest %d C%s: %u MHz\n", chip / 10, gold_temp / 10, low ? ", battery low" : "", gold_mhz);
++		} else if (!high && !low && chip != -1000 && chip <= (int)hot[1] * 10 && gold_temp <= (int)hot[3] * 10) {
+ 			err = gold_set(mhz[1]);
+ 			if (!said || err) {
+ 				printf("SWEET CPUCLK: fast cores at %u MHz, %u mV, %d.%d C\n", gold_mhz, gold_mv, gold_temp / 10, gold_temp % 10);
+@@ -843,7 +849,7 @@ gold_boost(__unused void *arg, __unused wait_result_t w)
+ 				return;
+ 			}
+ 		}
+-		assert_wait_timeout((event_t)&gold_temp, THREAD_UNINT, 500, NSEC_PER_MSEC);
++		assert_wait_timeout((event_t)&gold_temp, THREAD_UNINT, 200, NSEC_PER_MSEC);
+ 		(void)thread_block(THREAD_CONTINUE_NULL);
+ 	}
+ }
+@@ -852,8 +858,7 @@ gold_boost(__unused void *arg, __unused wait_result_t w)
+ void
+ sweet_cpu_state(char *out, size_t n)
+ {
+-	int t = tsens ? chip_temp() : -1000;
+-	snprintf(out, n, "cpu: %u MHz, %u mV, %d.%d C", gold_mhz, gold_mv, t / 10, t < 0 ? -t % 10 : t % 10);
++	snprintf(out, n, "cpu: %u MHz, %u mV, chip %d C, hottest %d C, slowed down %u times", gold_mhz, gold_mv, gold_chip / 10, gold_temp / 10, gold_downs);
+ }
+ 
+ void

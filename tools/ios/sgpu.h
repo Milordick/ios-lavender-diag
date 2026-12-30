@@ -78,7 +78,7 @@ struct sg_cmdbuf {
 	struct sg_buffer stream;        /* PM4; the last 64 bytes hold the end marker */
 	uint32_t n, cap;
 	uint32_t nbos;
-	struct sg_submit_bo bos[SG_MAX_BOS];
+	struct sg_submit_bo *bos;       /* SG_MAX_BOS of them, from sg_cmdbuf_new */
 	uint32_t fence;
 	uint32_t dispatches;
 	uint32_t draws;

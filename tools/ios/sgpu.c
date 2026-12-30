@@ -9,6 +9,8 @@
 
 typedef int kern_return_t;
 typedef struct __CFDictionary *CFMutableDictionaryRef;
+extern void *malloc(unsigned long);
+extern void free(void *);
 extern mach_port_t mach_task_self_;
 extern int printf(const char *, ...);
 extern uint64_t mach_continuous_time(void);
@@ -282,6 +284,9 @@ int
 sg_cmdbuf_new(struct sg_device *d, struct sg_cmdbuf *cb, uint32_t bytes)
 {
 	cb->dev = d;
+	if ((cb->bos = malloc(SG_MAX_BOS * sizeof(*cb->bos))) == 0) {
+		return -1;
+	}
 	int r = sg_buffer_new(d, &cb->stream, bytes);
 	if (r) {
 		return r;
@@ -294,7 +299,11 @@ sg_cmdbuf_new(struct sg_device *d, struct sg_cmdbuf *cb, uint32_t bytes)
 void
 sg_cmdbuf_free(struct sg_cmdbuf *cb)
 {
-	sg_buffer_free(cb->dev, &cb->stream);
+	if (cb->dev) {
+		sg_buffer_free(cb->dev, &cb->stream);
+	}
+	free(cb->bos);
+	cb->bos = 0;
 }
 
 void

@@ -113,6 +113,8 @@ extern void objc_autoreleasePoolPop(void *);
 extern id objc_msgSend(void);
 extern SEL sel_registerName(const char *);
 extern Class object_getClass(id);
+/* a method by its name, looked up once at each place */
+#define S(name) (__extension__({ static SEL s_; SEL v_ = s_; if (!v_) { s_ = v_ = sel_registerName(name); } v_; }))
 #define MSG(ret, ...) ((ret (*)(id, SEL, ##__VA_ARGS__))objc_msgSend)
 
 __attribute__((objc_root_class))
@@ -154,41 +156,6 @@ say(const char *t)
 	sg_log(dev.conn ? &dev : 0, t);
 }
 
-/* what the window server's first full-screen frames, and a few later ones, are made of: a line a draw, pixels read back when done */
-/* these frames' draws go to the log; and the next 3 whenever what /private/var/sweet-trace says changes (backboardd may not rename it) */
-static int trace_left;
-static void
-trace_asked(uint32_t frame)
-{
-	static char last[16];
-	char now[16] = { 0 };
-	if (trace_left > 0) {
-		trace_left--;
-		return;
-	}
-	if (frame % 4 != 1) {
-		return;
-	}
-	int fd = open("/private/var/sweet-trace", 0);
-	if (fd >= 0) {
-		int differ = 0;
-		if (read(fd, now, sizeof(now) - 1) > 0) {
-			for (unsigned i = 0; i < sizeof(now); i++) {
-				differ |= now[i] != last[i];
-			}
-		}
-		if (differ) {
-			memcpy(last, now, sizeof(now));
-			trace_left = frame == 1 ? 0 : 3;        /* what was there before the start: old */
-		}
-		close(fd);
-	}
-}
-static int tracing(uint32_t frame) { return frame == 2 || frame % 1000 == 0 || trace_left > 0; }
-static uint32_t frames;
-/* where the window server's time goes, over 100 command buffers: encoding, the commit call, commit to done; ns */
-static uint64_t t_enc, t_commit, t_done;
-static uint32_t t_n, t_draws, t_dwords, t_bos;
 static int window;      /* this is the window server, not an app (0308) */
 static int lenient;     /* the window server and apps: a refused draw is left out, the rest of the frame is drawn */
 #define BB_FLAG "/private/var/sweet-shaders/backboardd-once"
@@ -550,11 +517,11 @@ constant_type(const char *t, uint32_t *bytes)
 static id
 constant_key(const struct swc_constant_decl *d, uint32_t type)
 {
-	id k = MSG(id)(objc_getClass("MTLFunctionConstantInternal"), sel_registerName("alloc"));
+	id k = MSG(id)(objc_getClass("MTLFunctionConstantInternal"), S("alloc"));
 	id name = (id)CFStringCreateWithCString(0, d->name, 0x08000100);
-	k = k ? MSG(id, id, uint64_t, uint64_t, BOOL)(k, sel_registerName("initWithName:type:index:required:"), name, (uint64_t)type,
+	k = k ? MSG(id, id, uint64_t, uint64_t, BOOL)(k, S("initWithName:type:index:required:"), name, (uint64_t)type,
 	    (uint64_t)d->index, (BOOL)d->required) : 0;
-	MSG(void)(name, sel_registerName("release"));
+	MSG(void)(name, S("release"));
 	return k;
 }
 @implementation SweetMetalFunction
@@ -589,12 +556,12 @@ constant_key(const struct swc_constant_decl *d, uint32_t type)
 	}
 	id r = (id)CFDictionaryCreate(0, kv, kv ? kv + nd : 0, n, kCFTypeDictionaryKeyCallBacks, kCFTypeDictionaryValueCallBacks);
 	for (int i = 0; i < n; i++) {
-		MSG(void)((id)kv[i], sel_registerName("release"));
-		MSG(void)((id)kv[nd + i], sel_registerName("release"));
+		MSG(void)((id)kv[i], S("release"));
+		MSG(void)((id)kv[nd + i], S("release"));
 	}
 	free(d);
 	free(kv);
-	return MSG(id)(r, sel_registerName("autorelease"));
+	return MSG(id)(r, S("autorelease"));
 }
 @end
 @implementation SweetMetalLibrary
@@ -615,7 +582,7 @@ constant_key(const struct swc_constant_decl *d, uint32_t type)
 	}
 	SweetMetalFunction *f = make([SweetMetalFunction class]);
 	f->lib = self;
-	MSG(void)(self, sel_registerName("retain"));   /* the function reads the library's bytes when it compiles */
+	MSG(void)(self, S("retain"));   /* the function reads the library's bytes when it compiles */
 	snprintf(f->fname, sizeof(f->fname), "%s", t);
 	f->type = ty == 0 ? 1 : ty == 1 ? 2 : ty == 2 ? 3 : 0;
 	return f;
@@ -660,7 +627,7 @@ constant_key(const struct swc_constant_decl *d, uint32_t type)
 			break;
 		}
 		id k = v ? constant_key(&d[i], type) : 0;
-		const unsigned char *p = k ? MSG(const void *, id)(v, sel_registerName("constantValueWithFunctionConstant:"), k) : 0;
+		const unsigned char *p = k ? MSG(const void *, id)(v, S("constantValueWithFunctionConstant:"), k) : 0;
 		if (p) {
 			struct swc_constant *c = &f->fc[f->nfc++];
 			c->index = d[i].index;
@@ -673,7 +640,7 @@ constant_key(const struct swc_constant_decl *d, uint32_t type)
 			snprintf(t, sizeof(t), "SweetMetal: %s: required constant %s (%u) has no value", f->fname, d[i].name, d[i].index);
 		}
 		if (k) {
-			MSG(void)(k, sel_registerName("release"));
+			MSG(void)(k, S("release"));
 		}
 	}
 	if (d) {
@@ -684,7 +651,7 @@ constant_key(const struct swc_constant_decl *d, uint32_t type)
 		if (err) {
 			*err = e;
 		}
-		MSG(void)(f, sel_registerName("release"));
+		MSG(void)(f, S("release"));
 		return (id)0;
 	}
 	if (nd > 0) {
@@ -715,7 +682,7 @@ constant_key(const struct swc_constant_decl *d, uint32_t type)
 	if (!fd) {
 		return (id)0;
 	}
-	id n = MSG(id)(fd, sel_registerName("name")), v = MSG(id)(fd, sel_registerName("constantValues"));
+	id n = MSG(id)(fd, S("name")), v = MSG(id)(fd, S("constantValues"));
 	return v ? [self newFunctionWithName:n constantValues:v error:err] : [self newFunctionWithName:n];
 }
 @end
@@ -1067,9 +1034,7 @@ extern BOOL objc_msgSend_try(id, SEL) __asm("_objc_msgSend");
 	unsigned nkept, capkept;
 	SweetMetalTexture *back[8];     /* copies of surfaces drawn into, for write_back (kept) */
 	unsigned nback;
-	SweetMetalTexture *shown;       /* tracing: the full-screen target to read back */
-	uint32_t frame;
-	uint64_t t0, t1, t2;    /* made, committed, done */
+	uint64_t t1, t2;        /* committed, done */
 	void *done;             /* dispatch group: left when the handlers have run */
 	void *handlers[16];     /* completed handlers (blocks) */
 	unsigned nhandlers;
@@ -1080,7 +1045,7 @@ extern BOOL objc_msgSend_try(id, SEL) __asm("_objc_msgSend");
 #define CB_STREAM (1u << 20)
 #define CB_UPLOAD (256u << 10)
 static os_unfair_lock pool_lock, enc_lock, comp_lock;
-static struct { struct sg_buffer stream, upload; } pool[6];
+static struct { struct sg_buffer stream, upload; struct sg_submit_bo *bos; } pool[6];
 static unsigned npool;
 static void *done_queue;
 
@@ -1267,29 +1232,6 @@ finish(void *p)
 	} else if (lenient && cb->refused) {
 		ws_note(0);
 	}
-	if (lenient && cb->t1) {
-		t_done += sg_now_ns() - cb->t1;
-		if (++t_n == 100) {
-			char t[200];
-			snprintf(t, sizeof(t), "SweetMetal: mean of 100: encode %llu us, commit %llu us, done after %llu us; %u draws, %u dwords, %u buffers",
-			    (unsigned long long)t_enc / 100000, (unsigned long long)t_commit / 100000, (unsigned long long)t_done / 100000,
-			    t_draws / 100, t_dwords / 100, t_bos / 100);
-			say(t);
-			t_enc = t_commit = t_done = 0;
-			t_n = t_draws = t_dwords = t_bos = 0;
-		}
-	}
-	if (cb->shown && (cb->shown->b.cpu || sg_buffer_map(&dev, &cb->shown->b) == 0)) {
-		SweetMetalTexture *x = cb->shown;
-		sg_buffer_read(&dev, &x->b);
-		char t[200];
-		int n = snprintf(t, sizeof(t), "SweetMetal: frame %u done, status %d:", cb->frame, (int)cb->status);
-		for (int i = 0; i < 8; i++) {
-			uint32_t px = x->width / 2 + (i % 4) * 9, py = x->height * (i + 1) / 8 - 10;
-			n += snprintf(t + n, sizeof(t) - n, " %08x", *(volatile uint32_t *)((volatile char *)x->b.cpu + x->base + py * x->pitch + px * 4));
-		}
-		say(t);
-	}
 	for (unsigned i = 0; i < cb->nhandlers; i++) {
 		((void (^)(id))cb->handlers[i])(cb);
 		_Block_release(cb->handlers[i]);
@@ -1374,6 +1316,7 @@ make(Class c)
 	if (have) {
 		npool--;
 		b->cb.stream = pool[npool].stream;
+		b->cb.bos = pool[npool].bos;
 		b->upload = pool[npool].upload;
 	}
 	os_unfair_lock_unlock(&pool_lock);
@@ -1389,7 +1332,6 @@ make(Class c)
 	b->cb.border = &border;
 	b->ok = 1;
 	sg_use(&b->cb, &b->upload, SG_READ);
-	b->t0 = sg_now_ns();
 	return [b autorelease];
 }
 - (id)commandBufferWithUnretainedReferences
@@ -1438,7 +1380,6 @@ make(Class c)
 	if (status) {
 		return;
 	}
-	uint64_t now = sg_now_ns();
 	sg_use_first(&cb, &upload, used);
 	if (lenient && cb.err == SG_ERR_ARGS) {
 		static int told;
@@ -1456,14 +1397,7 @@ make(Class c)
 	note_written(self);
 	int r = ok ? sg_commit(&cb) : -1;
 	refused = ok && r && !cb.err;   /* by the kernel, not by the encoder: only that speaks against the GPU (boot 391) */
-	if (lenient) {
-		t1 = sg_now_ns();
-		t_enc += now - t0;
-		t_commit += t1 - now;
-		t_draws += cb.draws;
-		t_dwords += cb.n;
-		t_bos += cb.nbos;
-	}
+	t1 = sg_now_ns();
 	if (r) {
 		write_back(self, 0);
 	}
@@ -1516,11 +1450,12 @@ make(Class c)
 	int room = cb.stream.handle && upload.handle && npool < sizeof(pool) / sizeof(pool[0]) && status != 5;
 	if (room) {
 		pool[npool].stream = cb.stream;
+		pool[npool].bos = cb.bos;
 		pool[npool++].upload = upload;
 	}
 	os_unfair_lock_unlock(&pool_lock);
 	if (!room) {
-		sg_buffer_free(&dev, &cb.stream);
+		sg_cmdbuf_free(&cb);
 		sg_buffer_free(&dev, &upload);
 	}
 	if (done) {
@@ -2106,13 +2041,13 @@ ours(id t)
 @implementation SweetMetalRenderEncoder
 + (id)encoderFor:(SweetMetalCommandBuffer *)cb pass:(id)desc
 {
-	id atts = MSG(id)(desc, sel_registerName("colorAttachments"));
-	id a0 = MSG(id, uint64_t)(atts, sel_registerName("objectAtIndexedSubscript:"), 0);
-	SweetMetalTexture *tex = a0 ? MSG(id)(a0, sel_registerName("texture")) : 0, *into = 0;
-	id za = MSG(id)(desc, sel_registerName("depthAttachment")), sa = MSG(id)(desc, sel_registerName("stencilAttachment"));
-	SweetMetalTexture *zt = za ? MSG(id)(za, sel_registerName("texture")) : 0, *st = sa ? MSG(id)(sa, sel_registerName("texture")) : 0;
+	id atts = MSG(id)(desc, S("colorAttachments"));
+	id a0 = MSG(id, uint64_t)(atts, S("objectAtIndexedSubscript:"), 0);
+	SweetMetalTexture *tex = a0 ? MSG(id)(a0, S("texture")) : 0, *into = 0;
+	id za = MSG(id)(desc, S("depthAttachment")), sa = MSG(id)(desc, S("stencilAttachment"));
+	SweetMetalTexture *zt = za ? MSG(id)(za, S("texture")) : 0, *st = sa ? MSG(id)(sa, S("texture")) : 0;
 	int nocolor = 0;
-	uint64_t slice = 0, zslice = 0, load = tex ? MSG(uint64_t)(a0, sel_registerName("loadAction")) : 0;
+	uint64_t slice = 0, zslice = 0, load = tex ? MSG(uint64_t)(a0, S("loadAction")) : 0;
 	if (zt && (!ours(zt) || !zt->rows)) {
 		say("SweetMetal: a depth texture that is not ours: the pass goes without");
 		zt = 0;
@@ -2127,7 +2062,7 @@ ours(id t)
 		st = zt == st ? st : 0;
 	}
 	if (zt) {
-		zslice = MSG(uint64_t)(za ? za : sa, sel_registerName("slice"));
+		zslice = MSG(uint64_t)(za ? za : sa, S("slice"));
 		if (zslice >= (zt->depth ? zt->depth : 1)) {
 			zslice = 0;
 		}
@@ -2138,12 +2073,12 @@ ours(id t)
 		load = 0;
 	}
 	if (tex && ours(tex) && !nocolor) {
-		uint64_t level = MSG(uint64_t)(a0, sel_registerName("level"));
+		uint64_t level = MSG(uint64_t)(a0, S("level"));
 		if (level && level < tex->levels) {
 			tex = [tex sweetLevel:level];
 			level = 0;
 		}
-		slice = MSG(uint64_t)(a0, sel_registerName(tex->type == 7 ? "depthPlane" : "slice"));
+		slice = MSG(uint64_t)(a0, tex->type == 7 ? S("depthPlane") : S("slice"));
 		if (slice >= (tex->depth ? tex->depth : 1) || level) {
 			char m[160];
 			snprintf(m, sizeof(m), "SweetMetal: render pass into slice %llu level %llu of %ux%u type %u depth %u format %u: refused",
@@ -2153,12 +2088,12 @@ ours(id t)
 			cb->ok = lenient;
 			return (id)0;
 		}
-		uint64_t store = MSG(uint64_t)(a0, sel_registerName("storeAction"));
-		SweetMetalTexture *r = store == 2 || store == 3 ? MSG(id)(a0, sel_registerName("resolveTexture")) : 0;
+		uint64_t store = MSG(uint64_t)(a0, S("storeAction"));
+		SweetMetalTexture *r = store == 2 || store == 3 ? MSG(id)(a0, S("resolveTexture")) : 0;
 		if (r && ours(r) && r != tex) {
-			uint64_t rs = MSG(uint64_t)(a0, sel_registerName("resolveSlice"));
+			uint64_t rs = MSG(uint64_t)(a0, S("resolveSlice"));
 			if (r->width != tex->width || r->height != tex->height || r->cpp != tex->cpp || rs >= (r->depth ? r->depth : 1) ||
-			    MSG(uint64_t)(a0, sel_registerName("resolveLevel"))) {
+			    MSG(uint64_t)(a0, S("resolveLevel"))) {
 				say("SweetMetal: a resolve texture of another size: not filled");
 			} else if (store == 2 && load != 1 && (r->pitch & 63) == 0) {
 				tex = r;        /* one sample a pixel: draw where the result goes */
@@ -2181,18 +2116,6 @@ ours(id t)
 		cb->ok = window ? 0 : lenient;
 		return (id)0;
 	}
-	if (window && ((tex->width == 1125 && tex->height == 2436) || (tex->width == 2436 && tex->height == 1125)) && !cb->frame) {
-		cb->frame = ++frames;
-		trace_asked(cb->frame);
-		cb->shown = tracing(cb->frame) ? tex : 0;
-	}
-	if (cb->shown || (lenient && tracing(frames + 1))) {
-		char t[160];
-		snprintf(t, sizeof(t), "SweetMetal: pass in frame %u: %ux%u format %u gpu %#llx pitch %u load %llu", cb->frame, tex->width, tex->height,
-		    tex->format, (unsigned long long)tex->b.gpu + tex->base, tex->pitch,
-		    (unsigned long long)MSG(uint64_t)(a0, sel_registerName("loadAction")));
-		say(t);
-	}
 	if (load == 1) {
 		turn_in(cb, (id)tex);
 	}
@@ -2214,12 +2137,12 @@ ours(id t)
 	e->ras.sw = tex->width;
 	e->ras.sh = tex->height;
 	e->ras.mask = 15;
-	const int zclear = zt && za && MSG(uint64_t)(za, sel_registerName("loadAction")) == 2;
-	const int sclear = zt && st && zt->spitch && MSG(uint64_t)(sa, sel_registerName("loadAction")) == 2;
+	const int zclear = zt && za && MSG(uint64_t)(za, S("loadAction")) == 2;
+	const int sclear = zt && st && zt->spitch && MSG(uint64_t)(sa, S("loadAction")) == 2;
 	if (load == 2 || zclear || sclear) {                                    /* MTLLoadActionClear */
 		MTLClearColor c = { 0, 0, 0, 0 };
 		if (load == 2) {
-			c = MSG(MTLClearColor)(a0, sel_registerName("clearColor"));
+			c = MSG(MTLClearColor)(a0, S("clearColor"));
 		}
 		const float f[4] = { (float)c.red, (float)c.green, (float)c.blue, (float)c.alpha };
 		uint32_t k[4];
@@ -2233,13 +2156,13 @@ ours(id t)
 		g.offset += e->toff;
 		if (zclear || sclear) {
 			/* depth and stencil in the same draw: every pixel at the clear depth, through tests that always pass and write */
-			ra.znear = ra.zfar = zclear ? (float)MSG(double)(za, sel_registerName("clearDepth")) : 0;
+			ra.znear = ra.zfar = zclear ? (float)MSG(double)(za, S("clearDepth")) : 0;
 			ra.mask = load == 2 ? 15 : 0;
 			ra.su = 0;
 			z = zs_of(zt, e->zoff);
 			z.depth = zclear ? 1u | 2u | 7u << 2 : 0;
 			z.stencil = sclear ? 1u | 7u << 8 | 2u << 11 | 2u << 14 | 2u << 17 : 0;
-			z.ref = z.ref_bf = sclear ? (MSG(uint32_t)(sa, sel_registerName("clearStencil")) & 255) | 0xffff00u : 0;
+			z.ref = z.ref_bf = sclear ? (MSG(uint32_t)(sa, S("clearStencil")) & 255) | 0xffff00u : 0;
 			cb->cb.ras = &ra;
 			cb->cb.zs = &z;
 		}
@@ -2296,11 +2219,6 @@ ours(id t)
 - (void)popDebugGroup { }
 - (void)setViewport:(MTLViewport)v
 {
-	if (owner->shown || trace_left > 0) {
-		char t[160];
-		snprintf(t, sizeof(t), "SweetMetal: viewport %d,%d %dx%d on %ux%u", (int)v.x, (int)v.y, (int)v.w, (int)v.h, target->width, target->height);
-		say(t);
-	}
 	ras.x = (float)v.x;
 	ras.y = (float)v.y;
 	ras.w = (float)v.w;
@@ -2311,11 +2229,6 @@ ours(id t)
 - (void)setScissorRect:(MTLScissorRect)r
 {
 	uint64_t w = target->width, h = target->height;
-	if (owner->shown || trace_left > 0) {
-		char t[160];
-		snprintf(t, sizeof(t), "SweetMetal: scissor %d,%d %dx%d on %ux%u", (int)r.x, (int)r.y, (int)r.w, (int)r.h, target->width, target->height);
-		say(t);
-	}
 	uint64_t x1 = r.x + r.w < w ? r.x + r.w : w, y1 = r.y + r.h < h ? r.y + r.h : h;
 	ras.sx = (uint32_t)r.x;
 	ras.sy = (uint32_t)r.y;
@@ -2573,36 +2486,6 @@ bind_slot(id *slots, unsigned max, id o, uint64_t i)
 		owner->ok = lenient;
 		return;
 	}
-	if (owner->shown || trace_left > 0) {
-		char t[400];
-		int q = snprintf(t, sizeof(t), "SweetMetal: %s %u%s s %u,%u,%u,%u b %x", p->name[0] ? p->name : "?", count, cb->idx ? "i" : "v",
-		    ras.sx, ras.sy, ras.sw, ras.sh, cb->blend);
-		const struct sg_buffer *pb = nva ? vbuf[p->attr[va[0].attr].buffer] : 0;
-		for (int i = 0; i < 3 && pb && pb->cpu; i += 2) {
-			float v0[2];
-			memcpy(v0, (const char *)pb->cpu + (va[0].gpu - pb->gpu) + i * va[0].stride, 8);
-			q += snprintf(t + q, sizeof(t) - q, " %d,%d", (int)v0[0], (int)v0[1]);
-		}
-		for (int i = 0; i < SWC_TEXS && q < 340; i++) {
-			if (fs_.tex[i].gpu) {
-				q += snprintf(t + q, sizeof(t) - q, " t%d %ux%u/%u@%llx", i, fs_.tex[i].width, fs_.tex[i].height, fs_.tex[i].format,
-				    (unsigned long long)fs_.tex[i].gpu);
-			}
-		}
-		say(t);
-		for (int i = 0; i < 31; i++) {
-			if (!vbuf[i] || !vbuf[i]->cpu || vbuf[i] == pb || vb_[i].size < 64) {
-				continue;
-			}
-			float m[16];
-			memcpy(m, (const char *)vbuf[i]->cpu + voff[i], 64);
-			q = snprintf(t, sizeof(t), "SweetMetal:   vertex buffer %d:", i);
-			for (int j = 0; j < 16; j++) {
-				q += snprintf(t + q, sizeof(t) - q, " %d", (int)(m[j] * 10000));
-			}
-			say(t);
-		}
-	}
 	sg_use(cb, &p->vcode, SG_READ | p->clean);
 	sg_use(cb, &p->fcode, SG_READ | p->clean);
 	p->clean = SG_UNCHANGED;
@@ -2760,7 +2643,7 @@ vision_on_cpu(void)
 	Class c = done ? (Class)0 : (Class)objc_getClass("VNProcessingDevice");
 	if (c) {
 		done = 1;
-		class_replaceMethod(object_getClass((id)c), sel_registerName("defaultMetalDevice"), (IMP)no_device, "@16@0:8");
+		class_replaceMethod(object_getClass((id)c), S("defaultMetalDevice"), (IMP)no_device, "@16@0:8");
 		say("SweetMetal: Vision: its networks run on the CPU");
 	}
 }
@@ -2787,7 +2670,7 @@ coreimage_without_gl(void)
 	Class c = done ? (Class)0 : (Class)objc_getClass("CIContext");
 	if (c) {
 		done = 1;
-		class_replaceMethod(object_getClass((id)c), sel_registerName("internalGLContextWithOptions:"), (IMP)no_gl_context, "@24@0:8@16");
+		class_replaceMethod(object_getClass((id)c), S("internalGLContextWithOptions:"), (IMP)no_gl_context, "@24@0:8@16");
 	}
 }
 
@@ -2911,20 +2794,20 @@ stencil_face(id s, uint32_t *mask)
 	if (!s) {
 		return 7u << 8;
 	}
-	*mask = (MSG(uint32_t)(s, sel_registerName("readMask")) & 255) << 8 | (MSG(uint32_t)(s, sel_registerName("writeMask")) & 255) << 16;
-	return ((uint32_t)MSG(uint64_t)(s, sel_registerName("stencilCompareFunction")) & 7) << 8 |
-	    ((uint32_t)MSG(uint64_t)(s, sel_registerName("stencilFailureOperation")) & 7) << 11 |
-	    ((uint32_t)MSG(uint64_t)(s, sel_registerName("depthStencilPassOperation")) & 7) << 14 |
-	    ((uint32_t)MSG(uint64_t)(s, sel_registerName("depthFailureOperation")) & 7) << 17;
+	*mask = (MSG(uint32_t)(s, S("readMask")) & 255) << 8 | (MSG(uint32_t)(s, S("writeMask")) & 255) << 16;
+	return ((uint32_t)MSG(uint64_t)(s, S("stencilCompareFunction")) & 7) << 8 |
+	    ((uint32_t)MSG(uint64_t)(s, S("stencilFailureOperation")) & 7) << 11 |
+	    ((uint32_t)MSG(uint64_t)(s, S("depthStencilPassOperation")) & 7) << 14 |
+	    ((uint32_t)MSG(uint64_t)(s, S("depthFailureOperation")) & 7) << 17;
 }
 - (id)newDepthStencilStateWithDescriptor:(id)d
 {
 	SweetMetalDepthState *s = make([SweetMetalDepthState class]);
 	if (d) {
-		uint32_t f = (uint32_t)MSG(uint64_t)(d, sel_registerName("depthCompareFunction")) & 7;
-		uint32_t w = MSG(BOOL)(d, sel_registerName("isDepthWriteEnabled")) ? 2 : 0;
+		uint32_t f = (uint32_t)MSG(uint64_t)(d, S("depthCompareFunction")) & 7;
+		uint32_t w = MSG(BOOL)(d, S("isDepthWriteEnabled")) ? 2 : 0;
 		s->depth = f != 7 || w ? 1u | w | f << 2 | 0x40u : 0;   /* test, write, function, read */
-		id a = MSG(id)(d, sel_registerName("frontFaceStencil")), b = MSG(id)(d, sel_registerName("backFaceStencil"));
+		id a = MSG(id)(d, S("frontFaceStencil")), b = MSG(id)(d, S("backFaceStencil"));
 		uint32_t x = stencil_face(a, &s->mask), y = stencil_face(b, &s->mask_bf);
 		if (x != 7u << 8 || y != 7u << 8) {
 			s->stencil = 7u | x | y << 12;                  /* both faces, read */
@@ -2962,14 +2845,14 @@ stencil_face(id s, uint32_t *mask)
 
 - (id)newTextureWithDescriptor:(id)d
 {
-	uint64_t w = MSG(uint64_t)(d, sel_registerName("width")), h = MSG(uint64_t)(d, sel_registerName("height"));
-	uint64_t f = MSG(uint64_t)(d, sel_registerName("pixelFormat"));
-	uint64_t ty = MSG(uint64_t)(d, sel_registerName("textureType"));
+	uint64_t w = MSG(uint64_t)(d, S("width")), h = MSG(uint64_t)(d, S("height"));
+	uint64_t f = MSG(uint64_t)(d, S("pixelFormat"));
+	uint64_t ty = MSG(uint64_t)(d, S("textureType"));
 	uint64_t dz = 1;
 	uint32_t cpp = swc_texture_format((uint32_t)f);
 	const int zf = f == 250 || f == 252 || f == 260;
 	if (w == 0 || h == 0 || w > 8192 || h > 8192 || cpp == 0 || (ty > 5 && ty != 7) || ty == 1 ||
-	    (dz = ty == 7 ? MSG(uint64_t)(d, sel_registerName("depth")) : ty == 3 ? MSG(uint64_t)(d, sel_registerName("arrayLength")) :
+	    (dz = ty == 7 ? MSG(uint64_t)(d, S("depth")) : ty == 3 ? MSG(uint64_t)(d, S("arrayLength")) :
 	    ty == 5 ? 6 : 1) == 0 || dz > 512) {
 		char t[120];
 		snprintf(t, sizeof(t), "SweetMetal: texture %llux%llu type %llu format %llu: refused",
@@ -2986,7 +2869,7 @@ stencil_face(id s, uint32_t *mask)
 	t->type = (uint32_t)ty;
 	uint64_t one = (uint64_t)t->pitch * h;
 	if (ty == 4) {
-		t->samples = (uint32_t)MSG(uint64_t)(d, sel_registerName("sampleCount"));
+		t->samples = (uint32_t)MSG(uint64_t)(d, S("sampleCount"));
 	}
 	if (zf) {               /* the depth plane, then the stencil's; sides rounded up as for the unit's own tiles */
 		t->pitch = ((uint32_t)w * cpp + 255) & ~255u;
@@ -2998,7 +2881,7 @@ stencil_face(id s, uint32_t *mask)
 			one = t->soff + (uint64_t)t->spitch * t->rows;
 		}
 	}
-	uint64_t nl = ty == 2 && !zf ? MSG(uint64_t)(d, sel_registerName("mipmapLevelCount")) : 1;
+	uint64_t nl = ty == 2 && !zf ? MSG(uint64_t)(d, S("mipmapLevelCount")) : 1;
 	while (nl > 1 && !((w | h) >> (nl - 1))) {
 		nl--;                   /* more than down to 1x1 */
 	}
@@ -3032,8 +2915,8 @@ stencil_face(id s, uint32_t *mask)
 /* a turned texture (see turn_out) over x, the surface as it is; x itself if that cannot be. X's reference goes to the result */
 - (id)turned:(SweetMetalTexture *)x descriptor:(id)d
 {
-	const uint64_t rot = MSG(uint64_t)(d, sel_registerName("rotation")), w = MSG(uint64_t)(d, sel_registerName("width")),
-	    h = MSG(uint64_t)(d, sel_registerName("height"));
+	const uint64_t rot = MSG(uint64_t)(d, S("rotation")), w = MSG(uint64_t)(d, S("width")),
+	    h = MSG(uint64_t)(d, S("height"));
 	struct sg_target f = { 0 };
 	char m[160];
 	if (!(rot & 1) || rot > 3 || w != x->height || h != x->width || !sg_target_format(x->format, &f) || (x->pitch & 63)) {
@@ -3049,7 +2932,7 @@ stencil_face(id s, uint32_t *mask)
 	for (int i = 0; i < 128 && !first; i++) {
 		SweetMetalTexture *c = copies[i];
 		if (c && c->turn == rot && IOSurfaceGetID(c->surface) == IOSurfaceGetID(x->surface) && c->cpp == x->cpp &&
-		    objc_msgSend_try((id)c, sel_registerName("_tryRetain"))) {
+		    objc_msgSend_try((id)c, S("_tryRetain"))) {
 			first = c;
 		}
 	}
@@ -3111,7 +2994,7 @@ stencil_face(id s, uint32_t *mask)
 	for (int i = 0; i < 128 && !x; i++) {
 		SweetMetalTexture *c = copies[i];
 		if (c && !c->turn && c->from == row && c->at == at && c->width == w && c->height == h && c->cpp == cpp &&
-		    IOSurfaceGetID(c->surface) == IOSurfaceGetID(surface) && objc_msgSend_try((id)c, sel_registerName("_tryRetain"))) {
+		    IOSurfaceGetID(c->surface) == IOSurfaceGetID(surface) && objc_msgSend_try((id)c, S("_tryRetain"))) {
 			x = c;
 		}
 	}
@@ -3150,7 +3033,7 @@ stencil_face(id s, uint32_t *mask)
 - (id)planeTextureWithDescriptor:(id)d iosurface:(void *)surface plane:(uint64_t)plane
 {
 	char m[160];
-	const uint32_t f = (uint32_t)MSG(uint64_t)(d, sel_registerName("pixelFormat")), cpp = swc_texture_format(f);
+	const uint32_t f = (uint32_t)MSG(uint64_t)(d, S("pixelFormat")), cpp = swc_texture_format(f);
 	const uint64_t w = IOSurfaceGetWidthOfPlane(surface, plane), h = IOSurfaceGetHeightOfPlane(surface, plane);
 	const uint64_t row = IOSurfaceGetBytesPerRowOfPlane(surface, plane);
 	const uint64_t at = (uint64_t)((char *)IOSurfaceGetBaseAddressOfPlane(surface, plane) - (char *)IOSurfaceGetBaseAddress(surface));
@@ -3201,7 +3084,7 @@ stencil_face(id s, uint32_t *mask)
 		 * memory (WebKit's GPU process shows pages so) lies in many pieces.
 		 * The CPU has it mapped: a copy, like those for odd rows below.
 		 */
-		uint32_t f = (uint32_t)MSG(uint64_t)(d, sel_registerName("pixelFormat")), cpp = swc_texture_format(f);
+		uint32_t f = (uint32_t)MSG(uint64_t)(d, S("pixelFormat")), cpp = swc_texture_format(f);
 		uint64_t w = surface ? IOSurfaceGetWidth(surface) : 0, h = surface ? IOSurfaceGetHeight(surface) : 0;
 		uint64_t row = surface ? IOSurfaceGetBytesPerRow(surface) : 0;
 		if (plane || !cpp || !w || !h || w > 8192 || h > 8192 || (row & 7) || row < w * cpp || row > 65536 || IOSurfaceGetPlaneCount(surface) > 1) {
@@ -3224,7 +3107,7 @@ stencil_face(id s, uint32_t *mask)
 		for (int i = 0; i < 128 && !first; i++) {
 			SweetMetalTexture *c = copies[i];
 			if (c && !c->turn && IOSurfaceGetID(c->surface) == IOSurfaceGetID(surface) && c->cpp == x->cpp && c->width == x->width && c->height == x->height &&
-			    objc_msgSend_try((id)c, sel_registerName("_tryRetain"))) {     /* NO: it is going away */
+			    objc_msgSend_try((id)c, S("_tryRetain"))) {     /* NO: it is going away */
 				first = c;
 			}
 		}
@@ -3280,7 +3163,7 @@ stencil_face(id s, uint32_t *mask)
 		x->shared = 1;
 	}
 	os_unfair_lock_unlock(&surf_lock);
-	uint64_t f = MSG(uint64_t)(d, sel_registerName("pixelFormat"));
+	uint64_t f = MSG(uint64_t)(d, S("pixelFormat"));
 	uint32_t cpp = swc_texture_format((uint32_t)f);
 	if (r || (info.rowBytes & 31) || cpp == 0 || (uint64_t)info.width * cpp > info.rowBytes) {
 		snprintf(t, sizeof(t), "SweetMetal: IOSurface %u as a texture: %#x (format %llu, rows %u bytes): refused", sid, r,
@@ -3328,8 +3211,8 @@ bad:
 static SweetMetalPipelineC *
 compiled_pipeline(id d, id *cerr)
 {
-	id vf = MSG(id)(d, sel_registerName("vertexFunction"));
-	id ff = MSG(id)(d, sel_registerName("fragmentFunction"));
+	id vf = MSG(id)(d, S("vertexFunction"));
+	id ff = MSG(id)(d, S("fragmentFunction"));
 	Class fc = (Class)[SweetMetalFunction class];
 	if (!vf || !ff || object_getClass(vf) != fc || object_getClass(ff) != fc) {
 		return 0;
@@ -3360,24 +3243,24 @@ compiled_pipeline(id d, id *cerr)
 	for (uint32_t i = 0; i < nf; i++) {
 		p->fcode.cpu[i] = cf[i];
 	}
-	id vd = MSG(id)(d, sel_registerName("vertexDescriptor"));
+	id vd = MSG(id)(d, S("vertexDescriptor"));
 	if (vd) {
-		id as = MSG(id)(vd, sel_registerName("attributes")), ls = MSG(id)(vd, sel_registerName("layouts"));
-		SEL at = sel_registerName("objectAtIndexedSubscript:");
+		id as = MSG(id)(vd, S("attributes")), ls = MSG(id)(vd, S("layouts"));
+		SEL at = S("objectAtIndexedSubscript:");
 		for (uint64_t i = 0; i < 16; i++) {
 			id a = MSG(id, uint64_t)(as, at, i);
 			if (a) {
-				p->attr[i].format = (uint32_t)MSG(uint64_t)(a, sel_registerName("format"));
-				p->attr[i].offset = (uint32_t)MSG(uint64_t)(a, sel_registerName("offset"));
-				p->attr[i].buffer = (uint32_t)MSG(uint64_t)(a, sel_registerName("bufferIndex"));
+				p->attr[i].format = (uint32_t)MSG(uint64_t)(a, S("format"));
+				p->attr[i].offset = (uint32_t)MSG(uint64_t)(a, S("offset"));
+				p->attr[i].buffer = (uint32_t)MSG(uint64_t)(a, S("bufferIndex"));
 			}
 		}
 		for (uint64_t i = 0; i < 31; i++) {
 			id l = MSG(id, uint64_t)(ls, at, i);
 			if (l) {
-				p->stride[i] = (uint32_t)MSG(uint64_t)(l, sel_registerName("stride"));
-				p->step[i] = (uint32_t)MSG(uint64_t)(l, sel_registerName("stepFunction"));
-				p->rate[i] = (uint32_t)MSG(uint64_t)(l, sel_registerName("stepRate"));
+				p->stride[i] = (uint32_t)MSG(uint64_t)(l, S("stride"));
+				p->step[i] = (uint32_t)MSG(uint64_t)(l, S("stepFunction"));
+				p->rate[i] = (uint32_t)MSG(uint64_t)(l, S("stepRate"));
 			}
 		}
 	}
@@ -3410,24 +3293,24 @@ compiled_pipeline(id d, id *cerr)
 	 * colour per vertex (stride 32), the colour interpolated.
 	 */
 	char l[64] = "";
-	id label = d ? MSG(id)(d, sel_registerName("label")) : 0;
+	id label = d ? MSG(id)(d, S("label")) : 0;
 	if (label) {
 		CFStringGetCString((CFStringRef)label, l, sizeof(l), 0x08000100 /* UTF-8 */);
 	}
 	SweetMetalRPipe *p = cp ? (SweetMetalRPipe *)cp : make(strcmp(l, "sweet.vertexcolor") == 0 ? [SweetMetalPipelineVC class] :
 	    strcmp(l, "sweet.texture") == 0 ? [SweetMetalPipelineTex class] : [SweetMetalRPipe class]);
 	/* colour attachment 0 blending: MTLRenderPipelineColorAttachmentDescriptor */
-	id ca = d ? MSG(id, uint64_t)(MSG(id)(d, sel_registerName("colorAttachments")), sel_registerName("objectAtIndexedSubscript:"), (uint64_t)0) : 0;
+	id ca = d ? MSG(id, uint64_t)(MSG(id)(d, S("colorAttachments")), S("objectAtIndexedSubscript:"), (uint64_t)0) : 0;
 	if (p && ca) {
-		uint64_t m = MSG(uint64_t)(ca, sel_registerName("writeMask"));          /* MTLColorWriteMask: red 8, green 4, blue 2, alpha 1 */
+		uint64_t m = MSG(uint64_t)(ca, S("writeMask"));          /* MTLColorWriteMask: red 8, green 4, blue 2, alpha 1 */
 		p->mask = (uint32_t)((m >> 3 & 1) | (m >> 1 & 2) | (m << 1 & 4) | (m << 3 & 8));
 		p->masked = 1;
 	}
-	if (p && ca && MSG(BOOL)(ca, sel_registerName("isBlendingEnabled"))) {
+	if (p && ca && MSG(BOOL)(ca, S("isBlendingEnabled"))) {
 		uint64_t f[6] = {
-			MSG(uint64_t)(ca, sel_registerName("sourceRGBBlendFactor")), MSG(uint64_t)(ca, sel_registerName("destinationRGBBlendFactor")),
-			MSG(uint64_t)(ca, sel_registerName("rgbBlendOperation")), MSG(uint64_t)(ca, sel_registerName("sourceAlphaBlendFactor")),
-			MSG(uint64_t)(ca, sel_registerName("destinationAlphaBlendFactor")), MSG(uint64_t)(ca, sel_registerName("alphaBlendOperation")),
+			MSG(uint64_t)(ca, S("sourceRGBBlendFactor")), MSG(uint64_t)(ca, S("destinationRGBBlendFactor")),
+			MSG(uint64_t)(ca, S("rgbBlendOperation")), MSG(uint64_t)(ca, S("sourceAlphaBlendFactor")),
+			MSG(uint64_t)(ca, S("destinationAlphaBlendFactor")), MSG(uint64_t)(ca, S("alphaBlendOperation")),
 		};
 		p->blend = sg_blend_control((uint32_t)f[0], (uint32_t)f[1], (uint32_t)f[2], (uint32_t)f[3], (uint32_t)f[4], (uint32_t)f[5]);
 		char t[100];
@@ -3505,12 +3388,12 @@ compiled_pipeline(id d, id *cerr)
 }
 - (id)newComputePipelineStateWithDescriptor:(id)d options:(uint64_t)o reflection:(id *)r error:(id *)err
 {
-	return [self newComputePipelineStateWithFunction:d ? MSG(id)(d, sel_registerName("computeFunction")) : (id)0 options:o reflection:r error:err];
+	return [self newComputePipelineStateWithFunction:d ? MSG(id)(d, S("computeFunction")) : (id)0 options:o reflection:r error:err];
 }
 - (id)newDefaultLibraryWithBundle:(id)bundle error:(id *)err
 {
 	id n = [(id)CFStringCreateWithCString(0, "default", 0x08000100) autorelease], x = [(id)CFStringCreateWithCString(0, "metallib", 0x08000100) autorelease];
-	id path = bundle ? MSG(id, id, id)(bundle, sel_registerName("pathForResource:ofType:"), n, x) : (id)0;
+	id path = bundle ? MSG(id, id, id)(bundle, S("pathForResource:ofType:"), n, x) : (id)0;
 	return [self newLibraryWithFile:path error:err];
 }
 - (id)newSamplerStateWithDescriptor:(id)d
@@ -3519,16 +3402,16 @@ compiled_pipeline(id d, id *cerr)
 		return (id)0;
 	}
 	struct swc_sampler_desc k = {
-		.min_filter = (uint32_t)MSG(uint64_t)(d, sel_registerName("minFilter")),
-		.mag_filter = (uint32_t)MSG(uint64_t)(d, sel_registerName("magFilter")),
-		.mip_filter = (uint32_t)MSG(uint64_t)(d, sel_registerName("mipFilter")),
-		.address = { (uint32_t)MSG(uint64_t)(d, sel_registerName("sAddressMode")),
-		    (uint32_t)MSG(uint64_t)(d, sel_registerName("tAddressMode")), (uint32_t)MSG(uint64_t)(d, sel_registerName("rAddressMode")) },
-		.anisotropy = (uint32_t)MSG(uint64_t)(d, sel_registerName("maxAnisotropy")),
-		.pixel_coord = !MSG(BOOL)(d, sel_registerName("normalizedCoordinates")),
-		.compare = (uint32_t)MSG(uint64_t)(d, sel_registerName("compareFunction")),
-		.border = (uint32_t)MSG(uint64_t)(d, sel_registerName("borderColor")),
-		.lod_min = MSG(float)(d, sel_registerName("lodMinClamp")), .lod_max = MSG(float)(d, sel_registerName("lodMaxClamp")),
+		.min_filter = (uint32_t)MSG(uint64_t)(d, S("minFilter")),
+		.mag_filter = (uint32_t)MSG(uint64_t)(d, S("magFilter")),
+		.mip_filter = (uint32_t)MSG(uint64_t)(d, S("mipFilter")),
+		.address = { (uint32_t)MSG(uint64_t)(d, S("sAddressMode")),
+		    (uint32_t)MSG(uint64_t)(d, S("tAddressMode")), (uint32_t)MSG(uint64_t)(d, S("rAddressMode")) },
+		.anisotropy = (uint32_t)MSG(uint64_t)(d, S("maxAnisotropy")),
+		.pixel_coord = !MSG(BOOL)(d, S("normalizedCoordinates")),
+		.compare = (uint32_t)MSG(uint64_t)(d, S("compareFunction")),
+		.border = (uint32_t)MSG(uint64_t)(d, S("borderColor")),
+		.lod_min = MSG(float)(d, S("lodMinClamp")), .lod_max = MSG(float)(d, S("lodMaxClamp")),
 	};
 	SweetMetalSampler *s = make([SweetMetalSampler class]);
 	if (!swc_sampler_state(&k, &s->s)) {

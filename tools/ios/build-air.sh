@@ -18,14 +18,14 @@ for e in json.load(open(b + '/compile_commands.json')):
         open(b + '/flags-ir3.txt', 'w').write(' '.join(x for x in a if x.startswith(('-D', '-I', '-std'))))
         break
 PY
-CC="clang -target arm64-apple-ios16.0 -isysroot $SDK -O2 -Wall"
+CC="clang -target arm64-apple-ios16.0 -isysroot $SDK -O3 -mcpu=cortex-a73 -Wall"
 (cd "$B" && $CC $(cat flags-ir3.txt) -I../mesa-25.0.7/src/compiler/air -Wno-unused-function -c "$D/swcomp.c" -o "$O/swcomp.o")
 $CC -D_DARWIN_C_SOURCE -c "$D/aircomp.c" -o "$O/aircomp.o"
 clang++ -target arm64-apple-ios16.0 -isysroot "$SDK" -fuse-ld=lld -Wl,-adhoc_codesign -o "$O/aircomp" \
     "$O/aircomp.o" "$O/swcomp.o" $(cat "$B/archives.txt") -lc++ -lz -lm
 ls -la "$O/aircomp"
-# SweetMetal with the compiler in it (replaces build.sh's SweetMetal; run build.sh first for SweetMetal.o, sgpu.o)
+# SweetMetal with the compiler in it (replaces build.sh's SweetMetal; run build.sh first for SweetMetal.o, sgpu-fast.o)
 clang++ -target arm64-apple-ios16.0 -isysroot "$SDK" -fuse-ld=lld -Wl,-adhoc_codesign -bundle -o "$O/SweetMetal" \
-    "$O/SweetMetal.o" "$O/sgpu.o" "$O/swcomp.o" $(cat "$B/archives.txt") -lc++ -lz -lm -lobjc \
+    "$O/SweetMetal.o" "$O/sgpu-fast.o" "$O/swcomp.o" $(cat "$B/archives.txt") -lc++ -lz -lm -lobjc \
     -framework CoreFoundation -framework Foundation -framework Metal -framework IOKit -framework IOSurface
 ls -la "$O/SweetMetal"
