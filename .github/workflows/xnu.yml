@@ -1,5 +1,8 @@
 name: xnu
 
+permissions:
+  contents: write
+
 on:
   workflow_dispatch:
     inputs:
@@ -156,3 +159,19 @@ jobs:
           name: xnu-kernel
           path: out/
           if-no-files-found: warn
+
+      - name: Publish kernel to artifact branch
+        if: always()
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          [ -f out/kernel.development.sweet ] || exit 0
+          rm -rf pub && mkdir pub
+          cp out/kernel.* out/SHA256SUMS pub/
+          cd pub
+          git init -q
+          git config user.email "actions@github.com"
+          git config user.name "github-actions"
+          git add .
+          git commit -q -m "kernel artifact ${GITHUB_SHA}"
+          git push -q -f "https://x-access-token:${GH_TOKEN}@github.com/${GITHUB_REPOSITORY}.git" HEAD:refs/heads/artifacts/${GITHUB_RUN_ID}
