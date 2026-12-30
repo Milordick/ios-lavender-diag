@@ -1,0 +1,45 @@
+From: x <x@x>
+Subject: [PATCH] lavender-0414: no 3 s of waiting for the clock at the start
+
+diff --git a/iokit/Kernel/IOStartIOKit.cpp b/iokit/Kernel/IOStartIOKit.cpp
+--- a/iokit/Kernel/IOStartIOKit.cpp
++++ b/iokit/Kernel/IOStartIOKit.cpp
+@@ -69,10 +69,6 @@
+ #include <kern/clock.h>
+ #include <sys/time.h>
+ 
+-#if defined(SWEET)
+-extern "C" volatile uint32_t sweet_irq_count[3];
+-#endif
+-
+ void
+ IOKitInitializeTime( void )
+ {
+@@ -82,26 +78,7 @@
+ 	t.tv_nsec = 0;
+ 
+ #if defined(SWEET)
+-	/*
+-	 * lavender bring-up: the first boots never got past the 30 s IORTC wait
+-	 * below although the timer reaches the CPU in the loader. Busy-wait 3 s
+-	 * and show whether timer IRQs are taken, then skip the wait: no driver
+-	 * here publishes IORTC, so it can only time out.
+-	 */
+-	for (int i = 0; i < 3; i++) {
+-		uint64_t f = __builtin_arm_rsr64("CNTFRQ_EL0");
+-		uint64_t end = __builtin_arm_rsr64("CNTVCT_EL0") + f;
+-		while (__builtin_arm_rsr64("CNTVCT_EL0") < end) {
+-			;
+-		}
+-		IOLog("SWEET TIME %d: irq timer=%u ipi=%u other=%u daif=%#llx pmr=%#llx "
+-		    "cntv_ctl=%#llx cval-cnt=%lld hppir1=%#llx\n", i,
+-		    sweet_irq_count[0], sweet_irq_count[1], sweet_irq_count[2],
+-		    __builtin_arm_rsr64("DAIF"), __builtin_arm_rsr64("S3_0_C4_C6_0"),
+-		    __builtin_arm_rsr64("CNTV_CTL_EL0"),
+-		    (long long)(__builtin_arm_rsr64("CNTV_CVAL_EL0") - __builtin_arm_rsr64("CNTVCT_EL0")),
+-		    __builtin_arm_rsr64("S3_0_C12_C12_2"));
+-	}
++	/* 0414: no driver here publishes IORTC: nothing to wait for (0142 looked at the timer for 3 s here) */
+ 	(void)t;
+ #elif !defined(BCM2837)
+ // RTC is not present on this target
